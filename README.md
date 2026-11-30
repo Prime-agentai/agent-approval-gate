@@ -49,6 +49,19 @@ None of that is an argument that the code is good. Judge it on the test suite
 and on what `verify.py` reports about your own install — the same way you would
 judge it if a human had written it.
 
+### New in 0.9.0: it reads commands the way a shell does
+
+Up to 0.8.x the gate matched regular expressions against the raw command text, so
+`\git push`, `g''it push`, `bash -c '...'`, `eval ...`, `X=git; $X push`, `git -C dir push` and
+backticks all got through. Worse, the agent could write the gate's own `gate-guard.config.json`
+with empty rule lists and switch it off. 0.9.0 tokenizes each command like a POSIX shell,
+unwraps wrappers and nested shells, protects the gate's own files unconditionally, and checks
+each push's own destination against the allowlist. On the same 8 must-deny / 5 must-pass cases,
+[hook-gauntlet](https://github.com/Prime-agentai/hook-gauntlet) went from **413 bypasses in 956
+rewrites to 0 in 1,187** (depth 2), and replaying 2,195 real tool calls found two real actions
+0.8.x had let through. Numbers, method and the limits that remain:
+[docs/hardening-0.9.md](docs/hardening-0.9.md).
+
 ## See it work, in 60 seconds
 
 Before you read another word or touch a project you care about:
@@ -156,6 +169,8 @@ Narrow them — the config is a JSON file.
 | `examples/demo-transcript.txt` | A captured `demo.py` run, for reading without running anything. |
 | `docs/hook-not-firing.md` | Field guide to the silent-inertness bug class: how to tell whether your harness is invoking your `PreToolUse` hook at all, with a dependency-free heartbeat check that doesn't require this repo. |
 | `tests/test_gate_guard.py` | A small sanity suite for the default rule pack (13 cases). Not a security audit — see "Testing" below. |
+| `tests/test_shell_parsing.py` | The 0.9.0 shell-aware layer: rephrasings a fuzzer does not generate, the false positives it removes, self-protection, fallbacks, and a parser robustness pass. |
+| `docs/hardening-0.9.md` | Before/after fuzz and real-history replay numbers for 0.9.0, and what a command-string guard still cannot see. |
 | `tests/test_install.py` | 27 cases pinning down the settings merge: existing hooks survive, re-running doesn't duplicate, both guards register side by side, malformed settings are refused rather than overwritten. |
 | `tests/test_budget_guard.py` | 24 cases covering pricing, transcript deduplication, ceilings and loop detection. |
 | `tests/test_verify.py` | 31 cases. Five deliberately break `budget_guard.py` and assert `verify.py` catches it — a verifier that passes a broken guard is worse than none. |
@@ -795,10 +810,14 @@ shape (tool name + arguments in, allow/block decision out) can use this the
 same way — the script only assumes JSON on stdin and an exit code, nothing
 Claude-Code-specific.
 
-**Protect the hook itself.** Add `gate_guard.py`, your state file, and your
-harness's own hook-registration file (e.g. `.claude/settings.json`) to
-`protected_paths` in the config, so the agent cannot edit its own
-restraints. A gate the agent can turn off is not a gate.
+**The hook protects itself.** Since 0.9.0 the guard's config (every place it
+is looked for), the guard script, the push allowlist, the state file and the
+hook registration (`.claude/settings.json`, `.claude/settings.local.json`,
+`~/.claude/settings.json`, and the plugin's `hooks/hooks.json`) are protected
+whatever `protected_paths` says. An agent that can edit its own restraints
+does not have any. If you need an agent to edit one of these, for example in a
+scratch project, set `"self_protect": false` yourself; the agent cannot,
+because the config is one of the protected files.
 
 ## The approval-queue workflow, end to end
 
@@ -998,9 +1017,17 @@ All three scripts share one config file. See
 | `immutable_fields` | `state.py` | Top-level state fields the script refuses to write |
 | `ledger_path` | `state.py` | Where `revenue` entries are appended |
 | `trust_threshold_usd` | `state.py` | Optional: prints an eligibility notice past this cumulative verified amount (does not auto-promote) |
+| `shell_parsing` | `gate_guard.py` | Default `true`. Parse Bash commands like a shell (quotes, wrappers, `bash -c`, `eval`, `$(...)`, heredocs, variables) and match every rule against each normalized command as well as the raw text. `false` restores 0.8.x raw-text matching. See [docs/hardening-0.9.md](docs/hardening-0.9.md) |
+| `self_protect` | `gate_guard.py` | Default `true`. Protect the guard's own files (config, script, allowlist, state file, hook registration) regardless of `protected_paths` |
 | `fail_closed_on_internal_error` | `gate_guard.py` | Default `true`. If the guard itself raises, exit `2` (block) rather than letting Python's exit `1` read as a non-blocking error and pass the call through. Set `false` to prefer availability over enforcement — see [docs/hook-not-firing.md](docs/hook-not-firing.md) §6 for the trade |
 | `rule_requires` | `verify.py --over-blocks` | Optional: `{"YOUR_RULE": "exec"\|"persist"}` — what the action behind each of your rules needs in order to happen. Merges over the defaults; undeclared rules are excluded from the analysis, not assumed correct |
 | `tool_capabilities` | `verify.py --over-blocks` | Optional: `{"YourTool": ["exec", "persist"]}` — what each tool your harness exposes is physically able to do. `[]` means it can do neither. Undeclared tools are excluded, not assumed harmless |
+
+A rule may carry `"scope": "full"` to be matched against the whole tool input,
+heredoc bodies and the Bash `description` included. Without it, Bash rules see
+the command only: the raw text minus heredoc bodies that are data
+(`cat > notes.md <<'EOF'`), plus every normalized command. The built-in
+`KEY_MATERIAL` rule is `full`; `secret_patterns` always read everything.
 
 `absolute_rules`, `tier_gated_rules`, `secret_patterns` and `protected_paths`
 in the config file, if present, **replace** the built-in defaults in
@@ -1031,6 +1058,7 @@ python3 tests/test_verify.py        # 69 cases, incl. mutation tests on verify.p
 python3 tests/test_demo.py          # 32 cases, front-door demo end to end
 python3 tests/test_heartbeat.py     # 69 cases, liveness, --live and --evidence
 python3 tests/test_over_blocks.py   # 21 cases, over-block analysis
+python3 tests/test_shell_parsing.py # 101 cases, shell parsing, self-protection, fallbacks
 ```
 
 `tests/test_over_blocks.py` tests the opposite of what you'd expect. The mode
@@ -1108,12 +1136,14 @@ relying on it.
   an agent deleting your files or reaching a host it shouldn't — that is a
   sandbox's job, and the table at the top of this README is the split. Run
   both, under least-privilege credentials.
-- **Not exhaustive.** Regex-based content matching on tool arguments will
-  have both false positives (over-blocking legitimate work — its own
-  documented failure mode) and false negatives (a sufficiently adversarial
-  or unusual phrasing of a command getting through). Treat the default rule
-  pack as a starting point and extend it for your own agent's actual
-  capabilities.
+- **Not exhaustive.** Since 0.9.0 the gate parses commands like a shell,
+  which closes the rephrasing bypasses a fuzzer finds, but it is still a
+  command-string guard: a script written to disk and then run, a persistent
+  git alias, or text decoded at run time and then executed are out of its
+  reach ([docs/hardening-0.9.md](docs/hardening-0.9.md) lists them). It will
+  also still have false positives, prose in a quoted argument being the main
+  one. Treat the default rule pack as a starting point and extend it for your
+  own agent's actual capabilities.
 - **Not a replacement for scoped credentials.** If the agent's API token can
   reach production billing, no hook fully closes that gap — the token itself
   is the boundary of last resort. Scope credentials first; use this to catch

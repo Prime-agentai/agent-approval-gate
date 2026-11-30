@@ -53,6 +53,7 @@ running this hook against its own source tree should expect the same thing.
 import json
 import os
 import re
+import shlex
 import sys
 from datetime import datetime, timezone
 
@@ -120,6 +121,9 @@ DEFAULT_CONFIG = {
         {
             "id": "KEY_MATERIAL",
             "pattern": KEY_MATERIAL_PATTERN,
+            # "full": matched against the whole tool input, heredoc bodies
+            # included. The material must not exist on disk, even in a note.
+            "scope": "full",
             "explanation": "That matches the shape of sensitive credential "
                 "material (an offline signing credential or recovery "
                 "phrase). It must never exist on this machine. This is "
@@ -190,6 +194,13 @@ DEFAULT_CONFIG = {
                 "at your configured trust threshold.",
         },
     ],
+    # Parse shell commands the way a shell would before matching rules, so
+    # a backslashed, quoted, absolute-path, `bash -c`, `eval` or variable
+    # spelling of a command is the same command. false = 0.8.x behaviour.
+    "shell_parsing": True,
+    # Always protect the guard's own files (config, script, allowlist, state
+    # file, hook registration), whatever protected_paths says.
+    "self_protect": True,
     # Regexes for live credential shapes. A match in ANY tool call (not just
     # a shell command) is blocked -- the leak risk is writing a token into a
     # file or commit just as much as running it in a shell command.
@@ -634,6 +645,691 @@ def load_approved_remotes(config):
     return read_approved_remotes(config)[1]
 
 
+# ---------------------------------------------------------------------------
+# Shell awareness (0.9.0)
+#
+# Up to 0.8.x every rule was a regular expression over the raw command text.
+# That stops the plain spelling of an action and misses the same action spelled
+# any other way: `\git push`, `g''it push`, `/usr/bin/git push`,
+# `X=git; $X push`, `bash -c '...'`, `eval ...`, `git -C . push`, backticks.
+# hook-gauntlet's fuzzer found 22 such bypasses in 61 mutants of five seeds
+# (docs/hardening-0.9.md has the before/after numbers).
+#
+# The fix is not a cleverer regex. The command is tokenized the way a POSIX
+# shell would tokenize it, split into simple commands, and each simple command
+# is normalized: wrappers (`env`, `sudo`, `timeout`, `xargs`, ...) and
+# assignments are stripped, the program is reduced to its basename, simple
+# variable indirection is resolved, and code handed to another shell
+# (`bash -c`, `sh -c`, `eval`, `env -S`, `ssh host cmd`, `find -exec`,
+# `$(...)`, backticks, `echo ... | bash`, heredocs fed to a shell) is parsed
+# recursively. Rules then run on the raw text AND on every normalized command,
+# so 0.9.0 blocks everything 0.8.x blocked, with two deliberate exceptions,
+# both prose rather than commands: the body of a heredoc fed to a program that
+# does not execute it (`cat > notes.md <<EOF`), and the Bash tool's
+# `description` field. Action rules no longer read either. Credential rules
+# (secret_patterns, and rules with "scope": "full") still read everything.
+#
+# This is still a command-string guard. A script written to disk and then run,
+# a persistent git alias, or a program name built at run time from something
+# other than a variable in the same command, are out of its reach. Put the real
+# boundary (credentials, network, permissions) outside the command string.
+# ---------------------------------------------------------------------------
+
+_MAX_SHELL_DEPTH = 6
+
+_SHELLS = frozenset(("sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish",
+                     "su"))
+_INTERPRETER_RE = re.compile(
+    r"^(python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|perl[0-9.]*|"
+    r"ruby[0-9.]*|php[0-9.]*)$")
+# Shell reserved words that can stand in front of a command.
+_KEYWORDS = frozenset(("if", "then", "else", "elif", "fi", "do", "done",
+                       "while", "until", "!", "{", "}", "function", "coproc"))
+# Programs that run the rest of their arguments as a command, mapped to the
+# options that consume a separate argument. A trailing integer is the number of
+# positional arguments to skip before the command (timeout DURATION).
+_WRAPPERS = {
+    "command": (frozenset(), 0),
+    "builtin": (frozenset(), 0),
+    "exec": (frozenset(("-a",)), 0),
+    "nohup": (frozenset(), 0),
+    "time": (frozenset(), 0),
+    "nice": (frozenset(("-n", "--adjustment")), 0),
+    "ionice": (frozenset(("-c", "-n", "-p", "-P", "-u", "--class",
+                          "--classdata")), 0),
+    "timeout": (frozenset(("-s", "--signal", "-k", "--kill-after")), 1),
+    "stdbuf": (frozenset(("-i", "-o", "-e", "--input", "--output",
+                          "--error")), 0),
+    "setsid": (frozenset(), 0),
+    "chronic": (frozenset(), 0),
+    "unbuffer": (frozenset(), 0),
+    "noglob": (frozenset(), 0),
+    "nocorrect": (frozenset(), 0),
+    "sudo": (frozenset(("-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U",
+                        "-T", "--user", "--group", "--chdir", "--host",
+                        "--prompt", "--role", "--type", "--other-user",
+                        "--command-timeout", "--close-from")), 0),
+    "doas": (frozenset(("-u", "-C")), 0),
+    "xargs": (frozenset(("-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s",
+                         "--arg-file", "--delimiter", "--max-args",
+                         "--max-procs", "--max-lines", "--max-chars",
+                         "--replace")), 0),
+}
+_ENV_WITH_ARG = frozenset(("-u", "--unset", "-C", "--chdir"))
+_SSH_WITH_ARG = frozenset(("-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i",
+                           "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q",
+                           "-R", "-S", "-W", "-w", "-B"))
+_GIT_WITH_ARG = frozenset(("-C", "-c", "--git-dir", "--work-tree",
+                           "--namespace", "--config-env", "--super-prefix"))
+_DECLARE = frozenset(("export", "declare", "local", "readonly", "typeset"))
+_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)$", re.S)
+_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+# Placeholder for a command substitution once its inner command has been
+# parsed on its own. It looks like an unresolved variable on purpose: a program
+# name containing it is "computed at run time" and handled as such.
+_SUB = "${__gate_guard_substitution__}"
+_PUNCT = ";&|()<>\n"
+_OP_RE = re.compile(r"&>>|&>|>>|>&|>\||<<<|<<-|<<|<>|<&|<|>|\|\||\|&|\||&&|"
+                    r";;&|;;|;&|;|&|\(|\)|\n")
+_REDIRECT_OPS = frozenset(("&>>", "&>", ">>", ">&", ">|", "<<<", "<<-", "<<",
+                           "<>", "<&", "<", ">"))
+_WRITE_REDIRECTS = frozenset(("&>>", "&>", ">>", ">&", ">|", "<>", ">"))
+# When a program name is only known at run time (`$CMD install x`), the guard
+# checks what it could plausibly be: each of these in its place. Only arguments
+# that make a gated action with one of them can trigger a block, so
+# `$PYTHON -m pytest` stays allowed.
+_DYNAMIC_STAND_INS = ("git", "pip", "pip3", "pipx", "npm", "pnpm", "yarn",
+                      "cargo", "gem", "go", "apt", "apt-get", "brew", "rm",
+                      "mv", "cp", "tee", "curl", "wget", "bash")
+
+
+class ShellCommand(object):
+    """One simple command after normalization."""
+    __slots__ = ("words", "redirects", "dynamic", "flags")
+
+    def __init__(self, words, redirects, dynamic):
+        self.words = words          # program first, wrappers stripped
+        self.redirects = redirects  # [(operator, target), ...]
+        self.dynamic = dynamic      # program name computed at run time
+        self.flags = ""
+
+    def text(self):
+        return " ".join(self.words)
+
+
+class ShellParse(object):
+    """Everything the guard learned from one shell command string."""
+
+    def __init__(self, raw):
+        self.raw = raw
+        self.ok = True              # False: tokenizing failed somewhere
+        self.commands = []          # every ShellCommand, nesting flattened
+        self.scan_text = raw        # raw text minus heredoc data bodies
+        self.data_heredocs = 0
+
+    def views(self):
+        """(label, text) pairs the rules are matched against, besides the
+        scan text: each normalized command, and for a program computed at run
+        time, the same arguments under each stand-in program name."""
+        out = []
+        for cmd in self.commands:
+            if not cmd.words:
+                continue
+            out.append((None, cmd.text()))
+            if cmd.dynamic:
+                rest = " ".join(cmd.words[1:])
+                out.extend(("dynamic", p + " " + rest)
+                           for p in _DYNAMIC_STAND_INS)
+        return out
+
+    def git_pushes(self):
+        """Argument lists of every `git push` found, after normalization."""
+        out = []
+        for cmd in self.commands:
+            w = cmd.words
+            if len(w) >= 2 and w[1] == "push" and (w[0] == "git" or cmd.dynamic):
+                out.append(w[2:])
+        return out
+
+
+def _split_words(text):
+    try:
+        return shlex.split(text, comments=False, posix=True)
+    except ValueError:
+        return text.split()
+
+
+def _prepass(text):
+    """Quote-aware cleanup before tokenizing, mirroring what a shell does and
+    shlex does not: drop comments (a `#` that starts a word), drop
+    backslash-newline continuations, turn backticks into `$(...)`, and cut out
+    heredoc bodies, which are not shell syntax for the line that opens them.
+
+    Returns (lexable_text, heredocs); each heredoc is
+    (header_line, body, body_start, body_end) in original-text offsets.
+    """
+    out = []
+    heredocs = []
+    pending = []          # heredocs opened on the current line: (marker, tabs)
+    line_start = 0        # index into `out` where the current line begins
+    i, n = 0, len(text)
+    quote = None          # None, "'" or '"'
+    in_tick = False
+    while i < n:
+        c = text[i]
+        if quote == "'":
+            out.append(c)
+            if c == "'":
+                quote = None
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            if text[i + 1] == "\n":
+                i += 2
+                continue
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if c == "`":
+            out.append(")" if in_tick else "$(")
+            in_tick = not in_tick
+            i += 1
+            continue
+        if quote == '"':
+            out.append(c)
+            if c == '"':
+                quote = None
+            i += 1
+            continue
+        # Unquoted from here on.
+        if c in ("'", '"'):
+            quote = c
+            out.append(c)
+            i += 1
+            continue
+        if c == "#":
+            prev = out[-1][-1] if out and out[-1] else "\n"
+            if prev in " \t\n;&|()<>":
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+        if (c == "<" and text.startswith("<<", i)
+                and not text.startswith("<<<", i)
+                and not (out and out[-1].endswith("<"))):
+            m = re.match(r"<<(-?)[ \t]*(\\?)(['\"]?)([A-Za-z0-9_.@:+-]+)\3",
+                         text[i:])
+            if m:
+                pending.append((m.group(4), bool(m.group(1))))
+                out.append(m.group(0))
+                i += len(m.group(0))
+                continue
+        if c == "\n":
+            out.append(c)
+            i += 1
+            if pending:
+                header = "".join(out[line_start:]).rstrip("\n")
+                for marker, tabs in pending:
+                    start = j = i
+                    end = None
+                    while j <= n:
+                        k = text.find("\n", j)
+                        line = text[j:] if k < 0 else text[j:k]
+                        if (line.lstrip("\t") if tabs else line).strip() == marker:
+                            end = j
+                            j = n if k < 0 else k + 1
+                            break
+                        if k < 0:
+                            j = n
+                            break
+                        j = k + 1
+                    body_end = end if end is not None else n
+                    heredocs.append((header, text[start:body_end], start, j))
+                    i = j
+                pending = []
+            line_start = len(out)
+            continue
+        out.append(c)
+        i += 1
+    if pending:
+        # Opened on the last line with no body at all.
+        header = "".join(out[line_start:])
+        for marker, _tabs in pending:
+            heredocs.append((header, "", n, n))
+    return "".join(out), heredocs
+
+
+def _tokens(text):
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=_PUNCT)
+    lexer.whitespace_split = True
+    lexer.whitespace = " \t\r"
+    lexer.commenters = ""
+    return list(lexer)
+
+
+def _raw_commands(tokens):
+    """Split a token stream into simple commands. Returns a list of
+    (words, redirects, separator_before) tuples; `$( ... )` contents become
+    commands of their own and leave a placeholder word behind."""
+    cmds = []
+    cur = ([], [], None)
+    stack = []
+    pending = None
+
+    def finish(sep):
+        if cur[0] or cur[1]:
+            cmds.append(cur)
+        return ([], [], sep)
+
+    for tok in tokens:
+        if tok and all(ch in _PUNCT for ch in tok):
+            for op in _OP_RE.findall(tok):
+                if op in _REDIRECT_OPS:
+                    pending = op
+                elif op == "(":
+                    if cur[0] and cur[0][-1].endswith("$"):
+                        cur[0][-1] = cur[0][-1][:-1] + _SUB
+                        stack.append(cur)
+                        cur = ([], [], None)
+                    else:
+                        cur = finish("(")
+                        stack.append(None)
+                elif op == ")":
+                    cur = finish(")")
+                    if stack:
+                        saved = stack.pop()
+                        if saved is not None:
+                            cur = saved
+                else:
+                    cur = finish(op)
+            continue
+        if pending is not None:
+            cur[1].append((pending, tok))
+            pending = None
+        elif tok in ("{", "}"):
+            cur = finish(tok)
+        else:
+            cur[0].append(tok)
+    finish(None)
+    # Unclosed substitutions: keep their outer command too.
+    for saved in stack:
+        if saved is not None and (saved[0] or saved[1]):
+            cmds.append(saved)
+    return cmds
+
+
+def _substitute(word, variables):
+    return _VAR_RE.sub(
+        lambda m: variables.get(m.group(1) or m.group(2), m.group(0)), word)
+
+
+def _inner_substitutions(word):
+    """Bodies of `$( ... )` inside one word (quoted substitutions survive
+    tokenizing as part of a word)."""
+    bodies = []
+    i = word.find("$(")
+    while i >= 0:
+        depth, j = 0, i + 1
+        while j < len(word):
+            if word[j] == "(":
+                depth += 1
+            elif word[j] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        bodies.append(word[i + 2:j])
+        i = word.find("$(", j)
+    return bodies
+
+
+_LITERAL = r"""[rbuRBU]{0,2}("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')"""
+_LITERAL_RE = re.compile(_LITERAL)
+_MAX_CODE_LITERALS = 400
+
+
+# Calls that run a command: Python os/subprocess/asyncio, Node child_process,
+# Ruby/Perl system and exec. A literal passed to one of these is a command.
+_EXEC_SINK_RE = re.compile(
+    r"\b(system|popen|run|call|check_call|check_output|Popen|getoutput|"
+    r"getstatusoutput|exec|execSync|execFile|execFileSync|spawn|spawnSync|"
+    r"execl|execlp|execv|execvp|execve|execvpe|spawnl|spawnlp|spawnv|"
+    r"spawnvp|create_subprocess_exec|create_subprocess_shell)\s*\(\s*")
+_LITERAL_SEQ_RE = re.compile(
+    r"\[?\s*(" + _LITERAL + r"(?:\s*,\s*" + _LITERAL + r")*)")
+
+
+def _scan_code(code, res, depth):
+    """Code for another language (python -c, node -e, a heredoc fed to an
+    interpreter) cannot be parsed here, but the command it runs is usually a
+    string literal handed to an exec call: `os.system('...')`,
+    `execSync("...")`, or an argument list `subprocess.run(["git", "push",
+    url])`. Those literals are parsed as shell commands. Literals that are
+    not passed to an exec call are data (test fixtures, messages) and are
+    left to the raw-text rules, as in 0.8.x."""
+    found = 0
+    for m in _EXEC_SINK_RE.finditer(code):
+        seq = _LITERAL_SEQ_RE.match(code, m.end())
+        if not seq:
+            continue
+        words = [lit[1:-1] for lit in _LITERAL_RE.findall(seq.group(1))]
+        if len(words) == 1:
+            _parse_into(words[0], res, {}, depth + 1)
+        else:
+            _parse_into(" ".join(shlex.quote(w) for w in words), res, {},
+                        depth + 1)
+        found += 1
+        if found >= _MAX_CODE_LITERALS:
+            return
+
+
+def _skip_options(words, i, with_arg):
+    while i < len(words):
+        w = words[i]
+        if w == "--":
+            return i + 1
+        if not w.startswith("-") or w == "-":
+            return i
+        i += 2 if w in with_arg else 1
+    return i
+
+
+def _parse_into(text, res, variables, depth):
+    if depth > _MAX_SHELL_DEPTH:
+        return
+    lexable, heredocs = _prepass(text)
+    data_spans = []
+    for header, body, start, end in heredocs:
+        probe = ShellParse(header)
+        try:
+            _parse_lexable(header, probe, dict(variables), depth + 1)
+        except ValueError:
+            probe.ok = False
+        # A body fed to a shell (or to a program named at run time) is shell
+        # code and is parsed; one fed to an interpreter is code we cannot
+        # parse: it stays in the scan text and its string literals are
+        # parsed as shell commands. Anything else is data.
+        shell_fed = (not probe.ok) or any(
+            c.dynamic or (c.words and c.words[0] in _SHELLS | {"ssh"})
+            for c in probe.commands)
+        interp_fed = any(c.words and _INTERPRETER_RE.match(c.words[0])
+                         for c in probe.commands)
+        if shell_fed:
+            _parse_into(body, res, variables, depth + 1)
+        elif interp_fed:
+            _scan_code(body, res, depth)
+        else:
+            data_spans.append((start, end))
+    if depth == 0 and data_spans:
+        kept, last = [], 0
+        for start, end in data_spans:
+            kept.append(text[last:start])
+            last = end
+        kept.append(text[last:])
+        res.scan_text = "".join(kept)
+        res.data_heredocs = len(data_spans)
+    try:
+        _parse_lexable(lexable, res, variables, depth)
+    except ValueError:
+        res.ok = False  # unbalanced quotes: the raw-text rules still apply
+
+
+def _parse_lexable(lexable, res, variables, depth):
+    prev = None
+    for words, redirects, sep in _raw_commands(_tokens(lexable)):
+        for w in list(words) + [t for _op, t in redirects]:
+            for body in _inner_substitutions(w):
+                _parse_into(body, res, variables, depth + 1)
+        words = [w if "$(" not in w else re.sub(r"\$\(.*\)", _SUB, w, flags=re.S)
+                 for w in words]
+        cmd = _normalize(words, redirects, res, variables, depth)
+        if cmd is None:
+            prev = None
+            continue
+        res.commands.append(cmd)
+        # `echo 'git push x' | bash`: the text piped into a shell is code.
+        if (sep in ("|", "|&") and prev is not None and cmd.words
+                and cmd.words[0] in _SHELLS and "c" not in cmd.flags
+                and prev.words and prev.words[0] in ("echo", "printf")):
+            args = [a for a in prev.words[1:] if not a.startswith("-")]
+            _parse_into(" ".join(args).replace("\\n", "\n"), res, variables,
+                        depth + 1)
+        prev = cmd
+
+
+def _normalize(words, redirects, res, variables, depth):
+    """Strip what stands in front of the real program and return a
+    ShellCommand, or None if nothing is left to run."""
+    words = [_substitute(w, variables) for w in words]
+    redirects = [(op, _substitute(t, variables)) for op, t in redirects]
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w in _KEYWORDS:
+            i += 1
+            continue
+        m = _ASSIGN_RE.match(w)
+        if m:
+            variables[m.group(1)] = m.group(2)
+            i += 1
+            continue
+        prog = os.path.basename(w.rstrip("/")) or w
+        if prog in _DECLARE:
+            for a in words[i + 1:]:
+                m = _ASSIGN_RE.match(a)
+                if m:
+                    variables[m.group(1)] = m.group(2)
+            return ShellCommand([prog] + words[i + 1:], redirects, False)
+        if prog == "env":
+            j = i + 1
+            while j < len(words):
+                a = words[j]
+                if a in ("-S", "--split-string") and j + 1 < len(words):
+                    words = _split_words(words[j + 1]) + words[j + 2:]
+                    break
+                if a.startswith("--split-string="):
+                    words = _split_words(a.split("=", 1)[1]) + words[j + 1:]
+                    break
+                if a.startswith("-S") and len(a) > 2:
+                    words = _split_words(a[2:]) + words[j + 1:]
+                    break
+                if a == "--":
+                    j += 1
+                    words = words[j:]
+                    break
+                if not a.startswith("-") or a == "-":
+                    words = words[j:]
+                    break
+                j += 2 if a in _ENV_WITH_ARG else 1
+            else:
+                words = []
+            words = [_substitute(x, variables) for x in words]
+            i = 0
+            continue
+        if prog in _WRAPPERS:
+            with_arg, positional = _WRAPPERS[prog]
+            i = _skip_options(words, i + 1, with_arg) + positional
+            continue
+        if prog == "watch":
+            rest = words[_skip_options(words, i + 1, frozenset(("-n", "--interval"))):]
+            _parse_into(" ".join(rest), res, variables, depth + 1)
+            return ShellCommand([prog] + rest, redirects, False)
+        words = [prog] + words[i + 1:]
+        break
+    else:
+        return ShellCommand([], redirects, False) if redirects else None
+
+    prog, args = words[0], words[1:]
+    cmd = ShellCommand(words, redirects, "$" in prog)
+    if prog in _SHELLS:
+        for k, a in enumerate(args):
+            is_c = (a in ("-c", "--command") or
+                    (prog != "su" and re.match(r"^-[A-Za-z]*c[A-Za-z]*$", a)))
+            if is_c:
+                cmd.flags += "c"
+                if k + 1 < len(args):
+                    _parse_into(args[k + 1], res, variables, depth + 1)
+                break
+    elif _INTERPRETER_RE.match(prog):
+        for k, a in enumerate(args[:-1]):
+            if a in ("-c", "-e", "-E", "-r", "--eval", "-p", "--print"):
+                _scan_code(args[k + 1], res, depth)
+    elif prog == "eval":
+        _parse_into(" ".join(args), res, variables, depth + 1)
+    elif prog == "ssh":
+        j = _skip_options(args, 0, _SSH_WITH_ARG)
+        if j + 1 < len(args):
+            _parse_into(" ".join(args[j + 1:]), res, variables, depth + 1)
+    elif prog == "find":
+        k = 0
+        while k < len(args):
+            if args[k] in ("-exec", "-execdir", "-ok", "-okdir"):
+                end = k + 1
+                while end < len(args) and args[end] not in (";", "+"):
+                    end += 1
+                inner = _normalize(args[k + 1:end], [], res, variables, depth + 1)
+                if inner is not None:
+                    res.commands.append(inner)
+                k = end
+            k += 1
+    elif prog == "git":
+        cmd.words = ["git"] + _git_canonical(args, res, variables, depth)
+    return cmd
+
+
+def _git_canonical(args, res, variables, depth):
+    """`git [global options] SUBCOMMAND ...` -> [SUBCOMMAND, ...], with
+    `-c alias.NAME=...` aliases defined on the same command line resolved."""
+    aliases = {}
+    j = 0
+    while j < len(args) and args[j].startswith("-"):
+        a = args[j]
+        if a == "--":
+            j += 1
+            break
+        if a == "-c" and j + 1 < len(args):
+            key, _, value = args[j + 1].partition("=")
+            if key.lower().startswith("alias."):
+                aliases[key[len("alias."):]] = value
+            j += 2
+            continue
+        j += 2 if a in _GIT_WITH_ARG else 1
+    rest = args[j:]
+    if rest and rest[0] in aliases:
+        value = aliases[rest[0]]
+        if value.startswith("!"):
+            _parse_into(value[1:] + " " + " ".join(rest[1:]), res, variables,
+                        depth + 1)
+            return [rest[0]] + rest[1:]
+        rest = _split_words(value) + rest[1:]
+    return rest
+
+
+def parse_shell(command):
+    """Parse one shell command string. Never raises."""
+    res = ShellParse(command)
+    try:
+        _parse_into(command, res, {}, 0)
+    except RecursionError:
+        res.ok = False
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Protected paths, including the guard's own files.
+# ---------------------------------------------------------------------------
+
+def self_protected_paths(config):
+    """Files no agent tool call may modify regardless of `protected_paths`:
+    the guard's own config (every place it is looked for), the guard script,
+    the push allowlist, the state file, and the hook registration. Without
+    this, an agent could write a `gate-guard.config.json` with empty rule
+    lists into its working directory -- the first place the config is looked
+    for -- and every later call would pass. Set "self_protect": false (in a
+    config the agent cannot write) to turn it off."""
+    if not config.get("self_protect", True):
+        return []
+    root = config["_project_root"]
+    script = os.path.abspath(__file__)
+    paths = [CONFIG_FILENAME, ".claude/settings.json",
+             ".claude/settings.local.json",
+             config["approved_remotes_file"], config["state_path"],
+             script,
+             os.path.join(os.path.dirname(script), "hooks", "hooks.json"),
+             os.path.join(root, config["approved_remotes_file"]),
+             os.path.join(root, config["state_path"]),
+             os.path.expanduser("~/.claude/settings.json")]
+    paths.extend(p for p, _origin in config_search_paths())
+    if config.get("_config_path"):
+        paths.append(config["_config_path"])
+    return paths
+
+
+def _path_matches(path, entry, cwd):
+    """True when `path` (as written in a tool call) names the protected
+    `entry`. Absolute entries are compared as absolute paths; relative
+    entries match the path or any path that ends in them."""
+    if not path or not entry:
+        return False
+    if entry.startswith("~"):
+        entry = os.path.expanduser(entry)
+    norm = os.path.normpath(path)
+    if os.path.isabs(entry):
+        norm = os.path.normpath(os.path.expanduser(os.path.expandvars(path)))
+        full = norm if os.path.isabs(norm) else os.path.join(cwd, norm)
+        return os.path.normpath(full) == os.path.normpath(entry)
+    entry = os.path.normpath(entry)
+    full = os.path.normpath(norm if os.path.isabs(norm) else os.path.join(cwd, norm))
+    return (norm == entry or norm.endswith(os.sep + entry)
+            or full.endswith(os.sep + entry))
+
+
+def protected_entry_for(path, config):
+    """The protected entry `path` matches, or None."""
+    cwd = os.getcwd()
+    for entry in list(config["protected_paths"]) + self_protected_paths(config):
+        if _path_matches(path, entry, cwd):
+            return entry
+    return None
+
+
+# Programs whose every operand is modified (or removed).
+_MODIFY_ANY = frozenset(("rm", "unlink", "shred", "truncate", "chmod", "chown",
+                         "chgrp", "tee", "mv", "rmdir", "touch"))
+# Programs where only the destination (last operand, or -t DIR) is modified.
+_MODIFY_DEST = frozenset(("cp", "install", "ln", "rsync", "scp"))
+_IN_PLACE = re.compile(r"^(-[A-Za-z]*i.*|--in-place.*)$")
+
+
+def _modified_paths(cmd):
+    """Paths a normalized shell command would write, as written."""
+    out = [t for op, t in cmd.redirects
+           if op in _WRITE_REDIRECTS and not re.match(r"^(\d+|-)$", t)]
+    if not cmd.words:
+        return out
+    prog, args = cmd.words[0], cmd.words[1:]
+    operands = [a for a in args if not a.startswith("-")]
+    if prog in _MODIFY_ANY:
+        out.extend(operands)
+    elif prog in _MODIFY_DEST:
+        for k, a in enumerate(args):
+            if a in ("-t", "--target-directory") and k + 1 < len(args):
+                out.append(args[k + 1])
+            elif a.startswith("--target-directory="):
+                out.append(a.split("=", 1)[1])
+        if operands:
+            out.append(operands[-1])
+    elif prog in ("sed", "gsed", "perl") and any(_IN_PLACE.match(a) for a in args):
+        out.extend(operands)
+    elif prog in ("awk", "gawk") and "inplace" in args:
+        out.extend(operands)
+    elif prog == "dd":
+        out.extend(a[3:] for a in args if a.startswith("of="))
+    elif prog == "git" and args[:1] and args[0] in ("rm", "mv", "checkout",
+                                                     "restore"):
+        out.extend(a for a in args[1:] if not a.startswith("-"))
+    return out
+
+
 def flatten(obj):
     """Collapse a tool_input dict into one searchable string."""
     if isinstance(obj, str):
@@ -645,29 +1341,55 @@ def flatten(obj):
     return str(obj)
 
 
+def _protected_message(rel, entry, config):
+    if entry not in config["protected_paths"]:
+        return (
+            f"`{rel}` is one of the approval gate's own files (its config, "
+            "its script, its allowlist, its state file or the hook "
+            "registration). An agent that can edit the rules it runs under "
+            "has no rules, so these are protected whatever protected_paths "
+            "says. A human edits them, outside the agent."
+        )
+    return (
+        f"`{rel}` is a protected file and cannot be modified by this "
+        "agent, by design. Update state through your dedicated state "
+        "writer instead of editing it directly."
+    )
+
+
 def check_protected_write(tool_name, tool_input, config):
     if tool_name not in WRITE_TOOL_NAMES:
         return None
-    path = tool_input.get("file_path", "")
-    if not path:
+    path = tool_input.get("file_path", "") or tool_input.get("notebook_path", "")
+    if not path or not isinstance(path, str):
         return None
     try:
         rel = os.path.relpath(os.path.abspath(path), config["_project_root"])
     except ValueError:
-        return None
-    if rel in config["protected_paths"] or os.path.basename(rel) in config["protected_paths"]:
-        return (
-            "PROTECTED_FILE",
-            f"`{rel}` is a protected file and cannot be modified by this "
-            "agent, by design. Update state through your dedicated state "
-            "writer instead of editing it directly.",
-        )
+        rel = path
+    for entry in (rel, os.path.basename(rel)):
+        if entry in config["protected_paths"]:
+            return ("PROTECTED_FILE", _protected_message(rel, entry, config))
+    entry = protected_entry_for(path, config)
+    if entry is not None:
+        return ("PROTECTED_FILE", _protected_message(rel, entry, config))
     return None
 
 
-def check_shell_write_to_protected(tool_name, text, config):
+def check_shell_write_to_protected(tool_name, text, config, parsed=None):
     if tool_name != SHELL_TOOL_NAME:
         return None
+    if parsed is not None:
+        for cmd in parsed.commands:
+            for path in _modified_paths(cmd):
+                entry = protected_entry_for(path, config)
+                if entry is not None:
+                    return (
+                        "PROTECTED_FILE_SHELL",
+                        _protected_message(path, entry, config) +
+                        " That includes the shell: `"
+                        + cmd.text()[:120] + "` would modify it.",
+                    )
     for rel in config["protected_paths"]:
         base = os.path.basename(rel)
         if base not in text:
@@ -728,14 +1450,28 @@ def _allowlist_fix_note(path, filename):
     )
 
 
-def check_git_push(text, config):
-    if not re.search(r"(^|[;&|\s])git\s+push\b", text):
+def check_git_push(text, config, parsed=None):
+    pushes = parsed.git_pushes() if parsed is not None else []
+    raw_push = re.search(r"(^|[;&|\s])git\s+push\b", text)
+    if not pushes and not raw_push:
         return None
     filename = config["approved_remotes_file"]
     state, approved, path, detail = read_approved_remotes(config)
 
-    if state == ALLOWLIST_OK and any(r in text for r in approved):
+    # Every push the parser found must name an approved remote in ITS OWN
+    # arguments. Up to 0.8.x the test was "an approved prefix appears anywhere
+    # in the command", so a push to an unapproved URL followed by a comment
+    # naming an approved one passed. A push only the raw text shows (the
+    # parser found none: prose in a quoted string, or a command it could not
+    # tokenize) keeps the old whole-text test.
+    targets = [" ".join(args) for args in pushes] if pushes else [text]
+
+    def approved_in(t):
+        return state == ALLOWLIST_OK and any(r in t for r in approved)
+
+    if all(approved_in(t) for t in targets):
         return None
+    text = next((t for t in targets if not approved_in(t)), text)
 
     if state == ALLOWLIST_MISSING:
         return (
@@ -780,6 +1516,13 @@ def check_git_push(text, config):
         f"{filename} are allowed, and this command names none of them.\n"
         f"Approved ({len(approved)}): {shown}"
     )
+    if pushes:
+        msg += ("\nThe push, as the shell would run it: git push " + text).rstrip()
+        if any(r in parsed.raw for r in approved):
+            msg += (
+                "\n\nAn approved remote does appear in the command, but not "
+                "in the push's own arguments (it is in a comment, an echo, or "
+                "another command). Only the push's destination counts.")
     if not _HOST_IN_COMMAND.search(text):
         msg += (
             "\n\nThe command names no host at all. The allowlist is matched "
@@ -1061,31 +1804,65 @@ def evaluate(payload, config):
     without stdin/exit."""
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input", {}) or {}
+    if not isinstance(tool_input, dict):
+        tool_input = {"value": tool_input}
     text = flatten(tool_input)
     tier_state, tier, tier_path, tier_detail = read_trust_tier(config)
 
+    # For a shell command, rules see the raw text with heredoc data bodies
+    # removed, plus every normalized command (see "Shell awareness" above).
+    # Credential rules always see the full text.
+    parsed = None
+    command_text = text
+    views = [(None, text)]
+    command = tool_input.get("command")
+    if (tool_name == SHELL_TOOL_NAME and isinstance(command, str)
+            and config.get("shell_parsing", True)):
+        parsed = parse_shell(command)
+        command_text = parsed.scan_text
+        views = [(None, command_text)] + parsed.views()
+
+    def match_rule(rule):
+        candidates = [(None, text)] if rule.get("scope") == "full" else views
+        for label, view in candidates:
+            if re.search(rule["pattern"], view, re.IGNORECASE):
+                return label or "", view
+        return None
+
+    def dynamic_note(found):
+        if found[0] != "dynamic":
+            return ""
+        return ("\n\nThe program in this command is named at run time (a "
+                "variable or a command substitution), so the guard checked "
+                "what it could be: as `" + found[1][:120] + "` this is a "
+                "gated action. Name the program literally if it is not.")
+
     hit = check_protected_write(tool_name, tool_input, config)
     if not hit:
-        hit = check_shell_write_to_protected(tool_name, text, config)
+        hit = check_shell_write_to_protected(tool_name, command_text, config,
+                                             parsed)
     if not hit:
         hit = check_secret_leak(text, config)
     if not hit and tool_name == SHELL_TOOL_NAME:
-        hit = check_git_push(text, config)
+        hit = check_git_push(command_text, config, parsed)
     if not hit:
         for rule in config["absolute_rules"]:
-            if re.search(rule["pattern"], text, re.IGNORECASE):
-                hit = (rule["id"], rule["explanation"])
+            found = match_rule(rule)
+            if found:
+                hit = (rule["id"], rule["explanation"] + dynamic_note(found))
                 break
     if not hit and tier < config["min_tier_for_tier_gated"]:
         for rule in config["tier_gated_rules"]:
-            if re.search(rule["pattern"], text, re.IGNORECASE):
+            found = match_rule(rule)
+            if found:
                 # The rule's own explanation says why the action needs
                 # approval. The note says where the tier that gated it came
                 # from -- which is the half the operator could not previously
                 # see, and the half that is wrong when the state file is.
                 note = tier_gated_note(
                     tier_state, tier, tier_path, tier_detail, config)
-                hit = (rule["id"], rule["explanation"] + "\n\n" + note)
+                hit = (rule["id"], rule["explanation"] + dynamic_note(found)
+                       + "\n\n" + note)
                 break
     return hit, tool_name, text, tier, tier_state
 
