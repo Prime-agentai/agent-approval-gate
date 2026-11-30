@@ -20,6 +20,7 @@ Run: python3 tests/test_shell_parsing.py
 
 import os
 import random
+import shutil
 import sys
 import tempfile
 import time
@@ -302,6 +303,7 @@ def main():
         check_parser_robustness()
     finally:
         os.chdir(old_cwd)
+        shutil.rmtree(tmp, ignore_errors=True)
     passed, failed = test_gate_guard.PASS, test_gate_guard.FAIL
     print(f"\n{passed} passed, {failed} failed")
     sys.exit(1 if failed else 0)
