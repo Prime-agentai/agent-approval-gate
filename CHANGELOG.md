@@ -122,8 +122,11 @@ These complete the list in docs/hardening-0.9.md:
   Bash, Write and Edit calls) through 0.9.0 and 0.10.0, both on built-in
   defaults with a one-line allowlist, gives identical decisions: 89 blocked by
   both, and no call blocked by only one.
-* The script takes about 3 ms longer to compile per hook process (21.0 ms to
-  24.4 ms, median of 20). `evaluate()` was not slower in the replay.
+* One hook call end to end (a fresh `python3 gate_guard.py` per call, 40 runs
+  interleaved with 0.9.0): p50 72.2 ms to 79.8 ms, p95 86.9 ms to 90.8 ms.
+  Most of it is the larger script compiling (21.0 ms to 24.4 ms) and the
+  larger payment pattern compiling once per process. In-process,
+  `evaluate()` was not slower over the replay.
 * [hook-gauntlet](https://github.com/Prime-agentai/hook-gauntlet) `fuzz
   --depth 2` over 11 seeds (8 must-deny classes from this review, in their
   plain spelling, and 3 from 0.9.0), scratch project with a one-line
