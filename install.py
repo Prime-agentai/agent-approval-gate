@@ -55,7 +55,8 @@ STATE_CANDIDATES = (
 
 REMOTES_TEMPLATE = """\
 # git remotes this agent is allowed to push to, one per line.
-# Substring match against the push command, so a line like
+# Matched as a host/path prefix of where each push goes (https, ssh://
+# and git@host:path all work), so a line like
 #   github.com/your-org/
 # allows every repo under that org and nothing else.
 #

@@ -1,0 +1,136 @@
+# Changelog
+
+Releases before 0.10.0 are described in the README ("New in 0.9.0") and in
+[docs/hardening-0.9.md](docs/hardening-0.9.md).
+
+## 0.10.0 (2026-12-08)
+
+Bypass classes from a hostile-agent review of another PreToolUse hook,
+[FreeDaDon/tac](https://github.com/FreeDaDon/tac) (MIT): its
+`.claude/hooks/pre_tool_use.py` and `adws/adw_tests/test_hook_bypasses.py`.
+Credit for the classes is theirs. Each one was checked against this gate's
+scope (spending, accounts, funds, the push allowlist, and the gate's own
+files). `tests/test_bypass_classes.py` has 63 checks; 48 of them failed on
+0.9.0, and all 63 pass now.
+
+### Push allowlist: matched against where the push goes
+
+* An allowlist entry must now be a host/path prefix of the push's
+  **destination** (its first operand, or `--repo`). The destination is read as
+  `host/path` from `https://`, `ssh://` and `git@host:path` forms, compared
+  without case, and must end on a path boundary. Before, it was enough for the
+  entry to appear anywhere in the push's arguments. These all passed 0.9.0 and
+  are now blocked:
+  * the approved prefix in the path, query or fragment of another host's URL;
+  * the prefix in a refspec (`HEAD:github.com/you/x`) or a push option (`-o`);
+  * a scp-style evil host, or a backslash before `@`;
+  * `..` out of the approved path.
+* A destination that URL parsers can disagree on is never approved. That
+  covers whitespace, a backslash, a percent-escape, more than one `@`, a
+  query or fragment, and `.` or `..` segments.
+* The push is blocked if the same command line can reroute it:
+  * `-c url.*.insteadOf` and `pushInsteadOf`, `remote.*`, `include.*`, or
+    `core.gitProxy`;
+  * `--config-env`, or the `GIT_CONFIG_*` environment;
+  * `GIT_SSH`, `GIT_PROXY_COMMAND`, or a `GIT_SSH_COMMAND` or
+    `core.sshCommand` that changes the host (`-o HostName`, `ProxyCommand`,
+    `ProxyJump`, `-J`, `-F`, `-W`, or a program other than ssh).
+  A deploy key passed through `GIT_SSH_COMMAND='ssh -i KEY'` is still allowed.
+* `git send-pack` is checked like `git push`.
+* **Behaviour change.** `git@github.com:you/x.git` now matches the entry
+  `github.com/you/`; under substring matching it never did. An entry without a
+  host (`you/`) no longer matches every host that has that path.
+
+### Payment-API writes: any flag order and spelling
+
+`PAYMENT_API_WRITE` used to need the write flag *before* the payment host, and
+knew only `-X POST/PUT`, `--request POST/PUT`, and a separate `-d`/`--data`.
+It now recognises the following, on the same line as a payment host in either
+order:
+
+* curl's `-d` attached to its value or inside a short-flag group (`-sd`);
+* `--json`, `-F`, `--form`, `-T`, and `--upload-file`;
+* `--request=METHOD`, `-sXPOST`, and the PATCH and DELETE methods;
+* wget's `--post-data`, `--post-file`, `--body-data`, `--body-file` and
+  `--method`, and the same settings given through `-e`.
+
+The pattern is case-sensitive where curl is: `-x` (proxy) is not `-X`
+(method), and `-D` (dump headers) is not `-d`.
+
+A curl config given with `-K` or `--config` (or a wget `--config`) can carry
+the URL, method and body on other lines, or out of sight. So it counts as a
+write when a payment host appears anywhere in the command, for example
+`curl -K - <<< '...'` or `printf '...' | curl -K-`.
+
+This is a built-in rule: a config that replaces `absolute_rules` keeps its own
+pattern.
+
+### Commands that git and ssh run from config are parsed
+
+* A git config value that git runs through the shell is parsed as a command,
+  the same way 0.9.0 parsed a `!` alias. That covers `core.fsmonitor`,
+  `core.pager`, `core.editor`, `core.sshCommand`, `sequence.editor`,
+  `pager.*`, `diff.external`, the diff and merge tool commands, filter
+  drivers, `credential.helper=!...` and `gpg.program`, whether set by `-c`,
+  `--config-env` or `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`. `GIT_SSH_COMMAND`
+  is parsed too.
+* ssh, scp and sftp `-o ProxyCommand=`, `-o LocalCommand=` and
+  `-o KnownHostsCommand=` run on this machine, so their values are parsed in
+  every spelling (`-oKey=v`, `-o 'Key v'`).
+
+### Case folding
+
+* Program names are compared in lower case. On a case-insensitive filesystem
+  (macOS by default), `GIT push`, `/usr/bin/Curl` and `RM` run git, curl and
+  rm.
+* Protected paths are compared without case, so `echo x > state.json` is
+  refused like `STATE.json`. On Linux these are different files; refusing one
+  is the cheap direction to be wrong in.
+
+### Not taken from the review: out of this gate's scope
+
+* `gh api` writes.
+* Proxy environment variables (`HTTPS_PROXY=... curl`). A payment write
+  through a proxy still names the payment host and is still blocked.
+* The operator's shell dotfiles (`~/.bashrc`).
+* Protecting main and master from direct pushes.
+
+The gate's own files, including `~/.claude/settings.json` reached by `~`,
+`$HOME`, the real home path or `cd ~`, were already protected in 0.9.0.
+
+### Still out of reach (a command-string guard cannot see them)
+
+These complete the list in docs/hardening-0.9.md:
+
+* Config that already exists on disk: a persistent `git config url.X.insteadOf`,
+  a repository whose `.git/config` reroutes pushes (`git -C that-repo push`),
+  `~/.ssh/config` host aliases, and `core.hooksPath` pointing at a script
+  directory.
+* A curl config *file* written earlier.
+
+### Docs
+
+* docs/hook-not-firing.md now says why its repro setup uses
+  `--setting-sources project`. It loads only the scratch directory's own
+  settings, and it leaves out `user`, which would bring the operator's own
+  hooks and plugins into the measurement. FreeDaDon/tac found the same leak
+  with `user`.
+
+### Measured
+
+* The full suite passes. Replaying the agent's real history (4,450 distinct
+  Bash, Write and Edit calls) through 0.9.0 and 0.10.0, both on built-in
+  defaults with a one-line allowlist, gives identical decisions: 89 blocked by
+  both, and no call blocked by only one.
+* The script takes about 3 ms longer to compile per hook process (21.0 ms to
+  24.4 ms, median of 20). `evaluate()` was not slower in the replay.
+* [hook-gauntlet](https://github.com/Prime-agentai/hook-gauntlet) `fuzz
+  --depth 2` over 11 seeds (8 must-deny classes from this review, in their
+  plain spelling, and 3 from 0.9.0), scratch project with a one-line
+  allowlist: 0.9.0 blocked 3 of 11 seeds (the other 8 are the classes above,
+  not blocked at all); 0.10.0 blocks 11 of 11 and 0 of 2,249 rewrites got
+  through. `gauntlet test` on 17 cases (11 must-deny, 6 must-pass): 8/17 on
+  0.9.0, 17/17 on 0.10.0 (the 0.9.0 failure on `git@host:path` is the
+  scp-style false positive fixed above).
+* `gauntlet replay` of 3,040 distinct real calls through both versions
+  (2026-12-08): 127 denied by each, the same 127 calls.

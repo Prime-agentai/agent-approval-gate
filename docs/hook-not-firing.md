@@ -179,7 +179,16 @@ added the third.
 Each hook script below appends a line to a log file before doing anything
 else, so "did the hook actually run" is measured rather than inferred. Minimal
 setup in an empty directory: `--setting-sources project --strict-mcp-config`,
-matcher `Bash`.
+matcher `Bash`. `--setting-sources` is the list of settings files to load
+(`user`, `project`, `local`, per `claude --help` on 2.1.339), so `project` loads
+only that directory's `.claude/settings.json`, which holds the hook under
+test. Keep `user` out of the list: it loads your own `~/.claude/settings.json`
+hooks and plugins into the measurement.
+[FreeDaDon/tac](https://github.com/FreeDaDon/tac) hit exactly that with
+`user` and now runs its agents with `--setting-sources ""` plus a pinned
+`--settings` file. That suits an agent that can edit its own project
+settings, and it is not needed for this repro. We have not checked how managed
+(policy) settings interact with this flag.
 
 | what is broken in `command` | hook ran? | measured outcome |
 |---|---|---|

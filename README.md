@@ -49,6 +49,25 @@ None of that is an argument that the code is good. Judge it on the test suite
 and on what `verify.py` reports about your own install — the same way you would
 judge it if a human had written it.
 
+### New in 0.10.0: bypass classes from a hostile-agent review
+
+[FreeDaDon/tac](https://github.com/FreeDaDon/tac) hardened its own hook against a hostile agent.
+Checked against this gate, those bypass classes got through 0.9.0: 48 of the 63 new checks in
+`tests/test_bypass_classes.py` failed on it.
+
+* **The push allowlist is matched against where each push goes**: its destination, read as
+  host/path. Matching it against the push's arguments let the approved prefix pass from a
+  refspec, a push option or the path of another URL. A push is also blocked when the same
+  command line can reroute it (`url.*.insteadOf`, `GIT_CONFIG_*`, or a `GIT_SSH_COMMAND` that
+  changes the host).
+* **Payment-API writes are recognised in any flag order and spelling**: `-sd`, `--json`, `-F`,
+  `PATCH`/`DELETE`, a curl `-K` config, and wget `--post-data`.
+* **Commands that git or ssh run from config are parsed** like any other command:
+  `core.fsmonitor`, `core.pager`, `credential.helper=!...` and `ProxyCommand`.
+* **Program names and protected paths are compared without case.**
+
+Details are in [CHANGELOG.md](CHANGELOG.md).
+
 ### New in 0.9.0: it reads commands the way a shell does
 
 Up to 0.8.x the gate matched regular expressions against the raw command text, so
@@ -170,6 +189,7 @@ Narrow them — the config is a JSON file.
 | `docs/hook-not-firing.md` | Field guide to the silent-inertness bug class: how to tell whether your harness is invoking your `PreToolUse` hook at all, with a dependency-free heartbeat check that doesn't require this repo. |
 | `tests/test_gate_guard.py` | A small sanity suite for the default rule pack (13 cases). Not a security audit — see "Testing" below. |
 | `tests/test_shell_parsing.py` | The 0.9.0 shell-aware layer: rephrasings a fuzzer does not generate, the false positives it removes, self-protection, fallbacks, and a parser robustness pass. |
+| `tests/test_bypass_classes.py` | The 0.10.0 bypass classes (from FreeDaDon/tac's hostile-agent review): push destinations, payment-write flag spellings, commands run from git and ssh config, case folding, and the ordinary work each fix must not break. |
 | `docs/hardening-0.9.md` | Before/after fuzz and real-history replay numbers for 0.9.0, and what a command-string guard still cannot see. |
 | `tests/test_install.py` | 27 cases pinning down the settings merge: existing hooks survive, re-running doesn't duplicate, both guards register side by side, malformed settings are refused rather than overwritten. |
 | `tests/test_budget_guard.py` | 24 cases covering pricing, transcript deduplication, ceilings and loop detection. |
@@ -273,9 +293,13 @@ says "only approved remotes are allowed" when the allowlist does not exist
 sends you looking for a rule that is not the problem.
 
 **One consequence that will look like a bug the first time it happens:** the
-allowlist is matched against the *command string*, and `git push origin main`
-does not contain a destination. There is nothing in it for an allowlist entry
-to match, so it is blocked even when that remote is on your list. This is
+allowlist is matched against the push's destination *as written in the
+command*, and `git push origin main` names an alias, not a destination. There
+is no host in it for an allowlist entry to match, so it is blocked even when
+that remote is on your list. Since 0.10.0 an entry must be a host/path prefix
+of the destination (`github.com/you/` matches `https://github.com/you/x.git`,
+`ssh://git@github.com/you/x.git` and `git@github.com:you/x.git`), not merely
+appear somewhere in the push's arguments. This is
 correct — a guard that cannot see where a push is going must not wave it
 through — but it means an approved push has to name its destination. The
 block message detects this case (no host anywhere in the command) and says so

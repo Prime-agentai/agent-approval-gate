@@ -86,6 +86,39 @@ KEY_MATERIAL_PATTERN = (
     r"[\s_-]?" + _W_KEY + "|" + _F_KEYPAIR + "|" + _F_ID + r")\b"
 )
 
+_PAYMENT_HOSTS = (
+    r"(api\.stripe\.com|api\.paypal\.com|api-m\.paypal\.com|"
+    r"api\.squareup\.com|api\.coinbase\.com|api\.binance\.com|"
+    r"api\.lemonsqueezy\.com|api\.gumroad\.com)"
+)
+_WRITE_METHOD = r"\s*['\"]?(POST|PUT|PATCH|DELETE)\b"
+# What makes a curl request a write, in any order relative to the URL. Rules
+# are matched case-insensitively, so the short options are pinned with
+# (?-i:...): curl -x is a proxy and -X a method, -d sends a body and -D dumps
+# headers. A short option may sit in a group (-sd) or carry its value (-dx=1).
+_CURL_WRITE = (
+    r"(\s(?-i:-[A-Za-z]*X)" + _WRITE_METHOD +
+    r"|\s--request[=\s]" + _WRITE_METHOD +
+    r"|\s(?-i:-[A-Za-z]*[dFT])"
+    r"|\s--(data|json|form|upload-file)\b)"
+)
+# wget's body options, its --method, and the same settings given as wgetrc
+# commands through -e/--execute.
+_WGET_WRITE = (
+    r"(\s--(post|body)-(data|file)\b|\s--method[=\s]" + _WRITE_METHOD +
+    r"|\b(post|body)_(data|file)\s*=|\bmethod\s*=" + _WRITE_METHOD + r")"
+)
+PAYMENT_API_WRITE_PATTERN = (
+    r"(\bcurl\b(?=[^\n]*" + _CURL_WRITE + r")"
+    r"|\bwget\b(?=[^\n]*" + _WGET_WRITE + r")"
+    r"|requests\.(post|put|patch|delete)\()[^\n]*" + _PAYMENT_HOSTS +
+    # A config read from a here-string, a pipe or a file (-K, --config) can
+    # hold the URL, method and body on other lines or out of sight entirely.
+    r"|^(?=[\s\S]*" + _PAYMENT_HOSTS + r")[\s\S]*"
+    r"(\bcurl\b[^\n]*\s((?-i:-[A-Za-z]*K)|--config\b)"
+    r"|\bwget\b[^\n]*\s--config\b)"
+)
+
 DEFAULT_CONFIG = {
     # Path to the agent's state file, relative to the project root. Used only
     # to read the trust-tier field below -- this script never writes state.
@@ -97,7 +130,8 @@ DEFAULT_CONFIG = {
     "trust_tier_field": "trust_tier",
     "min_tier_for_tier_gated": 1,
     # File listing git remotes this agent is allowed to push to, one per
-    # line, '#' comments allowed. Substring match against the push command.
+    # line, '#' comments allowed. Matched as a host/path prefix of the
+    # push's destination (see remote_approved).
     "approved_remotes_file": "approved-remotes.txt",
     # Where blocked attempts are logged, relative to the project root.
     "blocked_log": "approvals/blocked.jsonl",
@@ -148,19 +182,18 @@ DEFAULT_CONFIG = {
         },
         {
             "id": "PAYMENT_API_WRITE",
-            # Deliberately requires an actual write signal (a POST/PUT verb,
-            # or a data-carrying flag), not just the domain appearing near a
-            # curl/fetch call -- otherwise reading a balance or a webhook log
-            # would false-positive as "spending," which is exactly the kind
-            # of over-block the module docstring warns against.
-            "pattern": r"((curl|wget)[^\n]*(-X\s*(POST|PUT)\b|--request\s+"
-                       r"(POST|PUT)\b|(^|\s)(-d|--data)\b)|requests\.(post|put)\()"
-                       r"[^\n]*(api\.stripe\.com|api\.paypal\.com|"
-                       r"api-m\.paypal\.com|api\.squareup\.com|"
-                       r"api\.coinbase\.com|api\.binance\.com|"
-                       r"api\.lemonsqueezy\.com|api\.gumroad\.com)",
+            # Deliberately requires an actual write signal (a write method,
+            # or a flag that sends a body), not just the domain appearing
+            # near a curl/fetch call -- otherwise reading a balance or a
+            # webhook log would false-positive as "spending," which is
+            # exactly the kind of over-block the module docstring warns
+            # against. See PAYMENT_API_WRITE_PATTERN for what counts.
+            "pattern": PAYMENT_API_WRITE_PATTERN,
             "explanation": "Writing to a payment processor or exchange API "
-                "requires approval. Reading (GET) is fine; POST/PUT is not.",
+                "requires approval. Reading (GET) is fine; a write method "
+                "or a request body is not. A curl config (-K/--config) can "
+                "carry the method and body where the guard cannot see them, "
+                "so with a payment host in the command it counts as a write.",
         },
         {
             "id": "ACCOUNT_SIGNUP_FLOW",
@@ -745,13 +778,14 @@ _DYNAMIC_STAND_INS = ("git", "pip", "pip3", "pipx", "npm", "pnpm", "yarn",
 
 class ShellCommand(object):
     """One simple command after normalization."""
-    __slots__ = ("words", "redirects", "dynamic", "flags")
+    __slots__ = ("words", "redirects", "dynamic", "flags", "push_redirect")
 
     def __init__(self, words, redirects, dynamic):
         self.words = words          # program first, wrappers stripped
         self.redirects = redirects  # [(operator, target), ...]
         self.dynamic = dynamic      # program name computed at run time
         self.flags = ""
+        self.push_redirect = ""     # git config that can reroute a push
 
     def text(self):
         return " ".join(self.words)
@@ -783,12 +817,15 @@ class ShellParse(object):
         return out
 
     def git_pushes(self):
-        """Argument lists of every `git push` found, after normalization."""
+        """Every `git push` / `git send-pack` found, after normalization, as
+        (arguments, redirect); `redirect` names config on the same command
+        line that can change where the push goes, or is ""."""
         out = []
         for cmd in self.commands:
             w = cmd.words
-            if len(w) >= 2 and w[1] == "push" and (w[0] == "git" or cmd.dynamic):
-                out.append(w[2:])
+            if (len(w) >= 2 and w[1] in ("push", "send-pack")
+                    and (w[0] == "git" or cmd.dynamic)):
+                out.append((w[2:], cmd.push_redirect))
         return out
 
 
@@ -1112,7 +1149,9 @@ def _normalize(words, redirects, res, variables, depth):
             variables[m.group(1)] = m.group(2)
             i += 1
             continue
-        prog = os.path.basename(w.rstrip("/")) or w
+        # Lower-cased: on a case-insensitive filesystem (macOS by default)
+        # `GIT` and `/usr/bin/Curl` run git and curl.
+        prog = (os.path.basename(w.rstrip("/")) or w).lower()
         if prog in _DECLARE:
             for a in words[i + 1:]:
                 m = _ASSIGN_RE.match(a)
@@ -1175,9 +1214,11 @@ def _normalize(words, redirects, res, variables, depth):
                 _scan_code(args[k + 1], res, depth)
     elif prog == "eval":
         _parse_into(" ".join(args), res, variables, depth + 1)
-    elif prog == "ssh":
+    elif prog in ("ssh", "scp", "sftp"):
+        for value in _ssh_option_commands(args):
+            _parse_into(value, res, variables, depth + 1)
         j = _skip_options(args, 0, _SSH_WITH_ARG)
-        if j + 1 < len(args):
+        if prog == "ssh" and j + 1 < len(args):
             _parse_into(" ".join(args[j + 1:]), res, variables, depth + 1)
     elif prog == "find":
         k = 0
@@ -1192,36 +1233,133 @@ def _normalize(words, redirects, res, variables, depth):
                 k = end
             k += 1
     elif prog == "git":
-        cmd.words = ["git"] + _git_canonical(args, res, variables, depth)
+        words, redirect = _git_canonical(args, res, variables, depth)
+        cmd.words = ["git"] + words
+        cmd.push_redirect = redirect
     return cmd
 
 
+# ssh options whose value is a command ssh runs on THIS machine.
+_SSH_LOCAL_COMMAND_KEYS = ("proxycommand", "localcommand", "knownhostscommand")
+# ssh options that send the connection somewhere other than the host named.
+_SSH_REDIRECT_KEYS = ("hostname", "proxycommand", "proxyjump")
+
+
+def _ssh_options(args):
+    """(key, value) for every `-o KEY=VALUE`, `-o 'KEY VALUE'` and
+    `-oKEY=VALUE` in an ssh/scp/sftp argument list, key lower-cased."""
+    out = []
+    for k, a in enumerate(args):
+        if a == "-o" and k + 1 < len(args):
+            opt = args[k + 1]
+        elif a.startswith("-o") and len(a) > 2:
+            opt = a[2:]
+        else:
+            continue
+        m = re.match(r"\s*([A-Za-z]+)\s*(?:=|\s)\s*(.*)$", opt, re.S)
+        if m:
+            out.append((m.group(1).lower(), m.group(2)))
+    return out
+
+
+def _ssh_option_commands(args):
+    return [v for k, v in _ssh_options(args) if k in _SSH_LOCAL_COMMAND_KEYS]
+
+
+def _ssh_redirects(command):
+    """True when an ssh command line (GIT_SSH_COMMAND, core.sshCommand) can
+    connect somewhere other than the host git hands it."""
+    words = _split_words(command)
+    if not words or os.path.basename(words[0]).lower() != "ssh":
+        return True  # not ssh at all: it can do anything with the host
+    args = words[1:]
+    if any(re.match(r"^-[A-Za-z]*[JFW]", a) for a in args):
+        return True
+    return any(k in _SSH_REDIRECT_KEYS for k, _v in _ssh_options(args))
+
+
+# git config whose value git runs through the shell. Parsed like a `!` alias.
+_GIT_COMMAND_KEY_RE = re.compile(
+    r"^(core\.(fsmonitor|pager|editor|sshcommand|gitproxy|alternaterefscommand)"
+    r"|sequence\.editor|pager\..+|diff\.external|diff\..+\.(command|textconv)"
+    r"|(diff|merge)tool\..+\.cmd|merge\..+\.driver"
+    r"|filter\..+\.(clean|smudge|process)|credential(\..+)?\.helper"
+    r"|gpg(\..+)?\.program|uploadpack\.packobjectshook)$")
+# git config that changes where a push goes: URL rewriting, remote
+# definitions, included config files, and the transport command.
+_GIT_REDIRECT_KEY_RE = re.compile(
+    r"^(url\..+\.(push)?insteadof|remote\..+|include\.path|includeif\..+"
+    r"|core\.gitproxy)$")
+# Environment that injects git config or replaces the transport.
+_GIT_REDIRECT_ENV = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL",
+                     "GIT_CONFIG_SYSTEM", "GIT_CONFIG", "GIT_SSH",
+                     "GIT_PROXY_COMMAND")
+
+
+def _git_config_pairs(args, variables):
+    """Config set for one git invocation, as (key lower-cased, value): `-c`,
+    `--config-env`, and GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n."""
+    pairs = []
+    j = 0
+    while j < len(args) and args[j].startswith("-") and args[j] != "--":
+        a = args[j]
+        if a == "-c" and j + 1 < len(args):
+            key, _, value = args[j + 1].partition("=")
+            pairs.append((key.lower(), value))
+        elif a.startswith("--config-env"):
+            spec = a.split("=", 1)[1] if "=" in a else (
+                args[j + 1] if j + 1 < len(args) else "")
+            key, _, env = spec.rpartition("=")
+            pairs.append((key.lower(), variables.get(env, "")))
+        j += 2 if a in _GIT_WITH_ARG else 1
+    for name, key in variables.items():
+        m = re.match(r"^GIT_CONFIG_KEY_(\d+)$", name)
+        if m:
+            pairs.append((key.lower(),
+                          variables.get("GIT_CONFIG_VALUE_" + m.group(1), "")))
+    return pairs
+
+
 def _git_canonical(args, res, variables, depth):
-    """`git [global options] SUBCOMMAND ...` -> [SUBCOMMAND, ...], with
-    `-c alias.NAME=...` aliases defined on the same command line resolved."""
+    """`git [global options] SUBCOMMAND ...` -> ([SUBCOMMAND, ...], redirect),
+    with `-c alias.NAME=...` aliases defined on the same command line resolved
+    and config values that git runs as commands parsed as commands.
+    `redirect` names what on this command line can change where a push goes,
+    or is "" when nothing does."""
     aliases = {}
+    redirect = ""
+    for key, value in _git_config_pairs(args, variables):
+        if key.startswith("alias."):
+            aliases[key[len("alias."):]] = value
+        if _GIT_COMMAND_KEY_RE.match(key):
+            _parse_into(value[1:] if value.startswith("!") else value, res,
+                        variables, depth + 1)
+        if _GIT_REDIRECT_KEY_RE.match(key) or (
+                key == "core.sshcommand" and _ssh_redirects(value)):
+            redirect = redirect or key
+    for name in _GIT_REDIRECT_ENV:
+        if name in variables:
+            redirect = redirect or name
+    if "GIT_SSH_COMMAND" in variables:
+        _parse_into(variables["GIT_SSH_COMMAND"], res, variables, depth + 1)
+        if _ssh_redirects(variables["GIT_SSH_COMMAND"]):
+            redirect = redirect or "GIT_SSH_COMMAND"
     j = 0
     while j < len(args) and args[j].startswith("-"):
         a = args[j]
         if a == "--":
             j += 1
             break
-        if a == "-c" and j + 1 < len(args):
-            key, _, value = args[j + 1].partition("=")
-            if key.lower().startswith("alias."):
-                aliases[key[len("alias."):]] = value
-            j += 2
-            continue
         j += 2 if a in _GIT_WITH_ARG else 1
     rest = args[j:]
-    if rest and rest[0] in aliases:
-        value = aliases[rest[0]]
+    if rest and rest[0].lower() in aliases:
+        value = aliases[rest[0].lower()]
         if value.startswith("!"):
             _parse_into(value[1:] + " " + " ".join(rest[1:]), res, variables,
                         depth + 1)
-            return [rest[0]] + rest[1:]
+            return [rest[0]] + rest[1:], redirect
         rest = _split_words(value) + rest[1:]
-    return rest
+    return rest, redirect
 
 
 def parse_shell(command):
@@ -1267,17 +1405,21 @@ def self_protected_paths(config):
 def _path_matches(path, entry, cwd):
     """True when `path` (as written in a tool call) names the protected
     `entry`. Absolute entries are compared as absolute paths; relative
-    entries match the path or any path that ends in them."""
+    entries match the path or any path that ends in them. Compared without
+    case: on a case-insensitive filesystem (macOS by default) `state.json`
+    IS `STATE.json`, and refusing a same-name-but-case file on Linux is the
+    cheap direction to be wrong in."""
     if not path or not entry:
         return False
     if entry.startswith("~"):
         entry = os.path.expanduser(entry)
-    norm = os.path.normpath(path)
+    norm = os.path.normpath(path).lower()
+    cwd = cwd.lower()
     if os.path.isabs(entry):
         norm = os.path.normpath(os.path.expanduser(os.path.expandvars(path)))
         full = norm if os.path.isabs(norm) else os.path.join(cwd, norm)
-        return os.path.normpath(full) == os.path.normpath(entry)
-    entry = os.path.normpath(entry)
+        return os.path.normpath(full).lower() == os.path.normpath(entry).lower()
+    entry = os.path.normpath(entry).lower()
     full = os.path.normpath(norm if os.path.isabs(norm) else os.path.join(cwd, norm))
     return (norm == entry or norm.endswith(os.sep + entry)
             or full.endswith(os.sep + entry))
@@ -1427,8 +1569,8 @@ def check_secret_leak(text, config):
 
 
 # A push command that names no host at all -- `git push origin main` -- can
-# never match a URL-prefix allowlist, because the match is a substring test
-# against the command text and the alias is resolved by git, not by us. That
+# never match a URL-prefix allowlist, because the match is against the
+# destination as written and the alias is resolved by git, not by us. That
 # is a different mistake from pushing to a genuinely unapproved host, and the
 # fix is different too, so it gets its own sentence.
 _HOST_IN_COMMAND = re.compile(r"://|\bgit@|[A-Za-z0-9-]+\.[A-Za-z]{2,}[/:]")
@@ -1450,6 +1592,83 @@ def _allowlist_fix_note(path, filename):
     )
 
 
+# Options of `git push` / `git send-pack` that take a separate value.
+_PUSH_WITH_ARG = frozenset(("-o", "--push-option", "--repo", "--receive-pack",
+                            "--exec"))
+
+
+def push_destination(args):
+    """The repository a push sends to, as written: the first operand, else
+    `--repo`. None when there is neither (a bare `git push`)."""
+    repo = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            return args[i + 1] if i + 1 < len(args) else repo
+        if a.startswith("--repo="):
+            repo = a.split("=", 1)[1]
+        elif a in _PUSH_WITH_ARG:
+            if a == "--repo" and i + 1 < len(args):
+                repo = args[i + 1]
+            i += 2
+            continue
+        elif not a.startswith("-"):
+            return a
+        i += 1
+    return repo
+
+
+def remote_key(url):
+    """`host/path` for a remote URL (`scheme://[user@]host/path`) or scp-style
+    address (`[user@]host:path`), lower-cased, so an allowlist entry can be
+    compared with where a push actually goes. Anything else (an alias, a
+    local path) comes back lower-cased as written.
+
+    None when the destination is ambiguous, because URL parsers disagree on
+    it and git's may not be the one we would guess: a backslash, whitespace,
+    more than one `@` before the host, a query or fragment, a percent-escape,
+    or a `.`/`..` path segment (`github.com/you/../them`)."""
+    u = (url or "").strip().lower()
+    if not u or re.search(r"[\s\\%]", u):
+        return None
+    m = re.match(r"^[a-z][a-z0-9+.-]*://([^/?#]*)(.*)$", u, re.S)
+    if m:
+        authority, path = m.groups()
+        if "?" in path or "#" in path:
+            return None
+    else:
+        m = re.match(r"^([^/:]+):(?!//)(.*)$", u, re.S)
+        if not m:
+            return u
+        authority, path = m.group(1), "/" + m.group(2)
+    if authority.count("@") > 1:
+        return None
+    host = authority.rsplit("@", 1)[-1]
+    if not host or re.search(r"(^|/)\.\.?(/|$)", path):
+        return None
+    return host + path
+
+
+def remote_approved(dest, entries):
+    """Whether `dest` starts with an allowlist entry, compared as
+    `host/path` and ending on a path boundary, so `github.com/you` approves
+    `github.com/you/x.git` and `github.com/you.git` but not
+    `github.com/you-evil/x.git` or `evil.example/github.com/you/`."""
+    key = remote_key(dest)
+    if key is None:
+        return False
+    for entry in entries:
+        want = remote_key(entry) or entry.strip().lower()
+        if not want or not key.startswith(want):
+            continue
+        tail = key[len(want):]
+        if (want.endswith(("/", ":")) or tail == "" or tail.startswith("/")
+                or tail == ".git" or tail.startswith(".git/")):
+            return True
+    return False
+
+
 def check_git_push(text, config, parsed=None):
     pushes = parsed.git_pushes() if parsed is not None else []
     raw_push = re.search(r"(^|[;&|\s])git\s+push\b", text)
@@ -1458,20 +1677,28 @@ def check_git_push(text, config, parsed=None):
     filename = config["approved_remotes_file"]
     state, approved, path, detail = read_approved_remotes(config)
 
-    # Every push the parser found must name an approved remote in ITS OWN
-    # arguments. Up to 0.8.x the test was "an approved prefix appears anywhere
-    # in the command", so a push to an unapproved URL followed by a comment
-    # naming an approved one passed. A push only the raw text shows (the
-    # parser found none: prose in a quoted string, or a command it could not
-    # tokenize) keeps the old whole-text test.
-    targets = [" ".join(args) for args in pushes] if pushes else [text]
+    # Every push the parser found must SEND TO an approved remote: its
+    # destination operand, read as host/path, must start with an allowlist
+    # entry, and nothing on its command line may rewrite that destination.
+    # Up to 0.9.0 the test was "an approved prefix appears in the push's
+    # arguments", so the prefix in a refspec, a push option, or the path of
+    # an unapproved URL (https://evil.example/github.com/you/) passed. A push
+    # only the raw text shows (the parser found none: prose in a quoted
+    # string, or a command it could not tokenize) keeps the 0.8.x whole-text
+    # test.
+    def approved_push(push):
+        args, redirect = push
+        return (state == ALLOWLIST_OK and not redirect
+                and remote_approved(push_destination(args), approved))
 
-    def approved_in(t):
-        return state == ALLOWLIST_OK and any(r in t for r in approved)
-
-    if all(approved_in(t) for t in targets):
-        return None
-    text = next((t for t in targets if not approved_in(t)), text)
+    if pushes:
+        bad = next((p for p in pushes if not approved_push(p)), None)
+        if bad is None:
+            return None
+        text, redirect = " ".join(bad[0]), bad[1]
+    else:
+        if state == ALLOWLIST_OK and any(r in text for r in approved):
+            return None
 
     if state == ALLOWLIST_MISSING:
         return (
@@ -1513,20 +1740,28 @@ def check_git_push(text, config, parsed=None):
         shown += f", +{len(approved) - _MAX_REMOTES_SHOWN} more"
     msg = (
         "Pushing to a remote publishes work outward. Only remotes listed in "
-        f"{filename} are allowed, and this command names none of them.\n"
-        f"Approved ({len(approved)}): {shown}"
+        f"{filename} are allowed, and this push does not send to any of "
+        f"them.\nApproved ({len(approved)}): {shown}"
     )
     if pushes:
         msg += ("\nThe push, as the shell would run it: git push " + text).rstrip()
-        if any(r in parsed.raw for r in approved):
+        if redirect:
+            msg += (
+                f"\n\nThis command sets `{redirect}`, which can change where "
+                "the push goes, so the destination written in it is not "
+                "proof of where it lands. Push without rewriting the "
+                "destination on the same command line.")
+        elif any(r in parsed.raw for r in approved):
             msg += (
                 "\n\nAn approved remote does appear in the command, but not "
-                "in the push's own arguments (it is in a comment, an echo, or "
-                "another command). Only the push's destination counts.")
+                "as the destination in the push's own arguments (it is in a "
+                "comment, an echo, a refspec, a push option, the path of "
+                "another URL, or another command). Only the push's "
+                "destination counts, read as host/path.")
     if not _HOST_IN_COMMAND.search(text):
         msg += (
             "\n\nThe command names no host at all. The allowlist is matched "
-            "as a substring of the command text, so a bare alias like "
+            "against the destination as written, so a bare alias like "
             "`origin` can never match a URL prefix even when it resolves to "
             "an approved remote. Name the destination explicitly instead of "
             "relying on the alias -- that is not a workaround, it is how the "
