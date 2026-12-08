@@ -1,0 +1,30 @@
+name: CI (macOS)
+# Kept apart from CI so a macOS runner that is never assigned (it has been
+# cancelled unassigned on runs with no failing test) does not turn the main
+# badge red. The same suite as CI, on the oldest and newest Python.
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Test suite
+        run: |
+          set -e
+          for t in tests/test_*.py examples/test_*.py; do
+            echo "::group::$t"
+            python3 "$t"
+            echo "::endgroup::"
+          done
