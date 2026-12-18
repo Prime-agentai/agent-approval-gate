@@ -257,11 +257,24 @@ SHELL_WRITE_VERBS = (
 
 # Tool names treated as "write" tools when checking protected paths. Claude
 # Code's built-ins are listed first; add your harness's equivalents.
-WRITE_TOOL_NAMES = ("Write", "Edit", "NotebookEdit")
+# Gemini CLI's `write_file` and `replace` are the same actions under other names.
+WRITE_TOOL_NAMES = ("Write", "Edit", "NotebookEdit", "write_file", "replace")
 
 # Tool name treated as a shell/command tool for the shell-write and git-push
-# checks. Claude Code's Bash tool by default.
+# checks. Claude Code's Bash tool by default; Codex CLI also calls it `Bash`.
 SHELL_TOOL_NAME = "Bash"
+
+# Every name a supported harness gives its shell tool: Claude Code and Codex
+# CLI `Bash`, Gemini CLI `run_shell_command`. Freehand has no tool names; see
+# normalize_payload().
+SHELL_TOOL_NAMES = (SHELL_TOOL_NAME, "run_shell_command")
+
+# Codex CLI sends every file edit as the tool `apply_patch`, with the patch
+# text (not a file path) in tool_input.command. The files it touches are named
+# in the patch's own headers.
+PATCH_TOOL_NAME = "apply_patch"
+PATCH_PATH_HEADERS = ("*** Add File: ", "*** Update File: ",
+                      "*** Delete File: ", "*** Move to: ")
 
 
 CONFIG_FILENAME = "gate-guard.config.json"
@@ -1499,6 +1512,53 @@ def _protected_message(rel, entry, config):
     )
 
 
+def normalize_payload(payload):
+    """Give a hook payload from another harness the shape the rules read.
+
+    Claude Code and Codex CLI send `{"tool_name", "tool_input"}`; Gemini CLI
+    does too, under its own tool names (handled by SHELL_TOOL_NAMES and
+    WRITE_TOOL_NAMES). Freehand's `pre_bash` sends the command at the top
+    level with no tool name at all, so without this step every Freehand call
+    read as an empty one and was allowed. Anything else comes back unchanged.
+    """
+    if not isinstance(payload, dict) or payload.get("tool_name"):
+        return payload
+    command = payload.get("command")
+    if payload.get("event") == "pre_bash" and isinstance(command, str):
+        out = {"tool_name": SHELL_TOOL_NAME,
+               "tool_input": {"command": command}}
+        for key in ("session_id", "session", "cwd"):
+            if key in payload:
+                out["session_id" if key == "session" else key] = payload[key]
+        out["hook_event_name"] = "pre_bash"
+        return out
+    return payload
+
+
+def patch_paths(patch_text):
+    """The files an `apply_patch` patch adds, updates, deletes or moves to."""
+    if not isinstance(patch_text, str):
+        return []
+    paths = []
+    for line in patch_text.splitlines():
+        for header in PATCH_PATH_HEADERS:
+            if line.startswith(header):
+                path = line[len(header):].strip()
+                if path:
+                    paths.append(path)
+    return paths
+
+
+def check_patch_write(tool_name, tool_input, config):
+    if tool_name != PATCH_TOOL_NAME:
+        return None
+    for path in patch_paths(tool_input.get("command")):
+        hit = check_protected_write("Write", {"file_path": path}, config)
+        if hit:
+            return hit
+    return None
+
+
 def check_protected_write(tool_name, tool_input, config):
     if tool_name not in WRITE_TOOL_NAMES:
         return None
@@ -1519,7 +1579,7 @@ def check_protected_write(tool_name, tool_input, config):
 
 
 def check_shell_write_to_protected(tool_name, text, config, parsed=None):
-    if tool_name != SHELL_TOOL_NAME:
+    if tool_name not in SHELL_TOOL_NAMES:
         return None
     if parsed is not None:
         for cmd in parsed.commands:
@@ -2037,6 +2097,7 @@ def evaluate(payload, config):
     """Pure decision function: (payload, config) -> (rule_id, explanation) or
     None, plus context. Kept separate from main() so it's easy to unit test
     without stdin/exit."""
+    payload = normalize_payload(payload)
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input", {}) or {}
     if not isinstance(tool_input, dict):
@@ -2051,7 +2112,7 @@ def evaluate(payload, config):
     command_text = text
     views = [(None, text)]
     command = tool_input.get("command")
-    if (tool_name == SHELL_TOOL_NAME and isinstance(command, str)
+    if (tool_name in SHELL_TOOL_NAMES and isinstance(command, str)
             and config.get("shell_parsing", True)):
         parsed = parse_shell(command)
         command_text = parsed.scan_text
@@ -2074,11 +2135,13 @@ def evaluate(payload, config):
 
     hit = check_protected_write(tool_name, tool_input, config)
     if not hit:
+        hit = check_patch_write(tool_name, tool_input, config)
+    if not hit:
         hit = check_shell_write_to_protected(tool_name, command_text, config,
                                              parsed)
     if not hit:
         hit = check_secret_leak(text, config)
-    if not hit and tool_name == SHELL_TOOL_NAME:
+    if not hit and tool_name in SHELL_TOOL_NAMES:
         hit = check_git_push(command_text, config, parsed)
     if not hit:
         for rule in config["absolute_rules"]:
@@ -2120,6 +2183,7 @@ def main():
     # if you would rather a broken guard let work continue.
     try:
         config = load_config()
+        payload = normalize_payload(payload)
         hit, tool_name, text, tier, tier_state = evaluate(payload, config)
         hb_state, hb_detail = record_heartbeat(
             config, payload, tool_name, "block" if hit else "allow",

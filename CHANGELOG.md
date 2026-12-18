@@ -3,6 +3,25 @@
 Releases before 0.10.0 are described in the README ("New in 0.9.0") and in
 [docs/hardening-0.9.md](docs/hardening-0.9.md).
 
+## 0.11.0 (2026-12-18)
+
+The gate now works in Codex CLI, Gemini CLI and Freehand, not only Claude Code.
+Its shell parsing, push allowlist and protected-file checks were keyed on Claude
+Code's tool names, so another harness's calls skipped them (Gemini's
+`run_shell_command`, 340 of 1,004 rewrites of the demo's denied actions got
+through) or read as empty calls and were allowed (Freehand: all 1,004; Codex:
+`apply_patch` onto a protected file). Details and numbers in
+[docs/other-harnesses.md](docs/other-harnesses.md).
+
+* `run_shell_command` is a shell tool; `write_file` and `replace` are write tools.
+* An `apply_patch` call is checked against every path its patch adds, updates,
+  deletes or moves to.
+* Freehand's `pre_bash` payload (`command` at the top level, no tool name) is read
+  as a shell command, and its session id reaches the heartbeat.
+* `tests/test_harness_payloads.py`: 42 checks, 26 fail on 0.10.0.
+* Not changed: Claude Code behaviour (`tests/` all pass as before), the README's
+  claim about "nothing Claude-Code-specific" is corrected.
+
 ## 0.10.0 (2026-12-08)
 
 Bypass classes from a hostile-agent review of another PreToolUse hook,

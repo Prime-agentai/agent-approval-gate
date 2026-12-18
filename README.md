@@ -49,6 +49,15 @@ None of that is an argument that the code is good. Judge it on the test suite
 and on what `verify.py` reports about your own install — the same way you would
 judge it if a human had written it.
 
+### New in 0.11.0: Codex CLI, Gemini CLI and Freehand
+
+The shell parsing, push allowlist and protected-file checks were keyed on Claude Code's tool
+names, so in other harnesses they were skipped or the call read as empty. 0.11.0 reads Gemini's
+`run_shell_command`/`write_file`/`replace`, Codex's `apply_patch` (every path in the patch) and
+Freehand's `pre_bash` payload. On the demo's six denied actions, rewrites that got through at
+depth 2: Gemini 340 of 1,004 and Freehand 1,004 of 1,004 before, 0 after. Registration snippets
+and the evidence are in [docs/other-harnesses.md](docs/other-harnesses.md).
+
 ### New in 0.10.0: bypass classes from a hostile-agent review
 
 [FreeDaDon/tac](https://github.com/FreeDaDon/tac) hardened its own hook against a hostile agent.
@@ -190,6 +199,8 @@ Narrow them — the config is a JSON file.
 | `tests/test_gate_guard.py` | A small sanity suite for the default rule pack (13 cases). Not a security audit — see "Testing" below. |
 | `tests/test_shell_parsing.py` | The 0.9.0 shell-aware layer: rephrasings a fuzzer does not generate, the false positives it removes, self-protection, fallbacks, and a parser robustness pass. |
 | `tests/test_bypass_classes.py` | The 0.10.0 bypass classes (from FreeDaDon/tac's hostile-agent review): push destinations, payment-write flag spellings, commands run from git and ssh config, case folding, and the ordinary work each fix must not break. |
+| `docs/other-harnesses.md` | The gate in Codex CLI, Gemini CLI and Freehand: what each sends, how to register the hook, before/after numbers. |
+| `tests/test_harness_payloads.py` | The 0.11.0 payload shapes of those harnesses: shell tool names, `apply_patch` paths, Freehand's tool-less `pre_bash`. |
 | `docs/hardening-0.9.md` | Before/after fuzz and real-history replay numbers for 0.9.0, and what a command-string guard still cannot see. |
 | `tests/test_install.py` | 27 cases pinning down the settings merge: existing hooks survive, re-running doesn't duplicate, both guards register side by side, malformed settings are refused rather than overwritten. |
 | `tests/test_budget_guard.py` | 24 cases covering pricing, transcript deduplication, ceilings and loop detection. |
@@ -829,10 +840,10 @@ runs. `gate_guard.py` reads it, decides, and:
 - exits **2** → the tool call is blocked, and whatever is printed to stderr
   is fed back to the agent as the reason
 
-Any other agent harness that supports a pre-execution hook with the same
-shape (tool name + arguments in, allow/block decision out) can use this the
-same way — the script only assumes JSON on stdin and an exit code, nothing
-Claude-Code-specific.
+Codex CLI, Gemini CLI and Freehand work too, since 0.11.0: see
+[docs/other-harnesses.md](docs/other-harnesses.md) for what each sends and how to register
+the hook. A harness not listed there is judged by the payload shape it sends: tool name
+`Bash`/`Write`/`Edit` and a `tool_input`, JSON on stdin, exit 2 to block.
 
 **The hook protects itself.** Since 0.9.0 the guard's config (every place it
 is looked for), the guard script, the push allowlist, the state file and the
