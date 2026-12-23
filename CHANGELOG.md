@@ -3,6 +3,30 @@
 Releases before 0.10.0 are described in the README ("New in 0.9.0") and in
 [docs/hardening-0.9.md](docs/hardening-0.9.md).
 
+## 0.11.1 (2026-12-23)
+
+An envelope the guard could not parse was allowed; the same guard blocked its own
+bugs. `main()` exited 0 on anything `json.load` rejected, while a crash anywhere
+after that point exited 2 under `fail_closed_on_internal_error`. Feeding it 27
+hostile envelopes (a corpus shaped like samuelcolvin/json-cases, MIT) showed the
+split: nesting 5000 deep was blocked as an internal error, nesting 200000 deep
+(a RecursionError inside `json.load`), a 6000-digit integer, non-JSON and truncated
+JSON all exited 0 with a foreign push inside.
+
+* Stdin that is not blank and does not parse now takes the same path as any other
+  failure the guard cannot decide: exit 2 with `INTERNAL ERROR`, or exit 0 when
+  `fail_closed_on_internal_error` is `false`.
+* Blank stdin is still allowed. A UTF-8 BOM before the JSON is read (it was an allow).
+* Not demonstrated as a bypass: Claude Code builds the payload with a JSON encoder,
+  so a model cannot make it unparseable. Whether another harness can is unverified.
+  This is consistency, not an exploit fix.
+* `tests/test_unparseable_payload.py`: 22 checks, 11 fail on 0.11.0 (source stashed).
+* Not changed: `budget_guard.py` still treats unparseable input as allow (it limits
+  spend, it is not a gate).
+* Known and left: a single-line command of 1 MB takes about 18 s to evaluate
+  (quadratic); Claude Code treats a hook timeout as non-blocking. A model response
+  cannot carry that much text, so it is not reachable from one call.
+
 ## 0.11.0 (2026-12-18)
 
 The gate now works in Codex CLI, Gemini CLI and Freehand, not only Claude Code.

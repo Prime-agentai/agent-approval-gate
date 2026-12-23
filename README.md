@@ -201,6 +201,7 @@ Narrow them — the config is a JSON file.
 | `tests/test_bypass_classes.py` | The 0.10.0 bypass classes (from FreeDaDon/tac's hostile-agent review): push destinations, payment-write flag spellings, commands run from git and ssh config, case folding, and the ordinary work each fix must not break. |
 | `docs/other-harnesses.md` | The gate in Codex CLI, Gemini CLI and Freehand: what each sends, how to register the hook, before/after numbers. |
 | `tests/test_harness_payloads.py` | The 0.11.0 payload shapes of those harnesses: shell tool names, `apply_patch` paths, Freehand's tool-less `pre_bash`. |
+| `tests/test_unparseable_payload.py` | An envelope that does not parse (200000-deep nesting, a 6000-digit integer, non-JSON, truncated) fails closed; blank stdin allowed; a BOM is read. |
 | `docs/hardening-0.9.md` | Before/after fuzz and real-history replay numbers for 0.9.0, and what a command-string guard still cannot see. |
 | `tests/test_install.py` | 27 cases pinning down the settings merge: existing hooks survive, re-running doesn't duplicate, both guards register side by side, malformed settings are refused rather than overwritten. |
 | `tests/test_budget_guard.py` | 24 cases covering pricing, transcript deduplication, ceilings and loop detection. |
@@ -1054,7 +1055,7 @@ All three scripts share one config file. See
 | `trust_threshold_usd` | `state.py` | Optional: prints an eligibility notice past this cumulative verified amount (does not auto-promote) |
 | `shell_parsing` | `gate_guard.py` | Default `true`. Parse Bash commands like a shell (quotes, wrappers, `bash -c`, `eval`, `$(...)`, heredocs, variables) and match every rule against each normalized command as well as the raw text. `false` restores 0.8.x raw-text matching. See [docs/hardening-0.9.md](docs/hardening-0.9.md) |
 | `self_protect` | `gate_guard.py` | Default `true`. Protect the guard's own files (config, script, allowlist, state file, hook registration) regardless of `protected_paths` |
-| `fail_closed_on_internal_error` | `gate_guard.py` | Default `true`. If the guard itself raises, exit `2` (block) rather than letting Python's exit `1` read as a non-blocking error and pass the call through. Set `false` to prefer availability over enforcement — see [docs/hook-not-firing.md](docs/hook-not-firing.md) §6 for the trade |
+| `fail_closed_on_internal_error` | `gate_guard.py` | Default `true`. If the guard itself raises, or its stdin is not blank and does not parse (0.11.1), exit `2` (block) rather than letting Python's exit `1` read as a non-blocking error and pass the call through. Set `false` to prefer availability over enforcement — see [docs/hook-not-firing.md](docs/hook-not-firing.md) §6 for the trade |
 | `rule_requires` | `verify.py --over-blocks` | Optional: `{"YOUR_RULE": "exec"\|"persist"}` — what the action behind each of your rules needs in order to happen. Merges over the defaults; undeclared rules are excluded from the analysis, not assumed correct |
 | `tool_capabilities` | `verify.py --over-blocks` | Optional: `{"YourTool": ["exec", "persist"]}` — what each tool your harness exposes is physically able to do. `[]` means it can do neither. Undeclared tools are excluded, not assumed harmless |
 

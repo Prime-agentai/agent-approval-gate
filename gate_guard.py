@@ -2165,11 +2165,61 @@ def evaluate(payload, config):
     return hit, tool_name, text, tier, tier_state
 
 
-def main():
+def internal_error(exc):
+    """Exit the way a guard that could not decide must: closed unless the
+    operator opted out with fail_closed_on_internal_error=false."""
+    fail_closed = True
     try:
-        payload = json.load(sys.stdin)
-    except Exception:
-        sys.exit(0)  # Malformed hook input is not the agent's doing.
+        fail_closed = bool(load_config().get(
+            "fail_closed_on_internal_error", True))
+    except BaseException:
+        pass
+    print(
+        f"gate_guard: INTERNAL ERROR in the approval gate itself: "
+        f"{type(exc).__name__}: {exc}\n"
+        f"This is not a policy decision -- the guard could not reach one. "
+        f"{'Failing CLOSED (call blocked).' if fail_closed else 'Failing OPEN (call allowed).'}\n"
+        f"Fix the guard before relying on it; a hook that cannot run is a "
+        f"hook that is not protecting anything.",
+        file=sys.stderr,
+    )
+    sys.exit(2 if fail_closed else 0)
+
+
+BLANK_STDIN = object()
+
+
+def read_payload():
+    """Read the hook envelope from stdin. Returns BLANK_STDIN for a blank stdin (a
+    harness probing the hook, nothing to judge); raises on anything else that
+    does not parse, so main() treats it like any other thing the guard could
+    not decide. A UTF-8 BOM is tolerated."""
+    stream = getattr(sys.stdin, "buffer", sys.stdin)
+    raw = stream.read()
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8-sig")
+    elif raw.startswith("\ufeff"):
+        raw = raw[1:]
+    if not raw.strip():
+        return BLANK_STDIN
+    return json.loads(raw)
+
+
+def main():
+    # An unparseable envelope used to exit 0 ("not the agent's doing"), while
+    # the same guard failed closed on its own bugs, so an input the guard
+    # could not read (200000-deep nesting, a 6000-digit integer, truncated
+    # JSON) was waved through but one 5000 levels deep was blocked. Same
+    # question, same answer now: if the guard cannot decide, it follows
+    # fail_closed_on_internal_error.
+    try:
+        payload = read_payload()
+    except SystemExit:
+        raise
+    except BaseException as exc:
+        internal_error(exc)
+    if payload is BLANK_STDIN:
+        sys.exit(0)
 
     # Everything from here on is this guard's own logic, and a bug in it must
     # not be able to quietly wave a gated call through. Under Claude Code's
@@ -2191,22 +2241,7 @@ def main():
     except SystemExit:
         raise
     except BaseException as exc:
-        fail_closed = True
-        try:
-            fail_closed = bool(load_config().get(
-                "fail_closed_on_internal_error", True))
-        except BaseException:
-            pass
-        print(
-            f"gate_guard: INTERNAL ERROR in the approval gate itself: "
-            f"{type(exc).__name__}: {exc}\n"
-            f"This is not a policy decision -- the guard could not reach one. "
-            f"{'Failing CLOSED (call blocked).' if fail_closed else 'Failing OPEN (call allowed).'}\n"
-            f"Fix the guard before relying on it; a hook that cannot run is a "
-            f"hook that is not protecting anything.",
-            file=sys.stderr,
-        )
-        sys.exit(2 if fail_closed else 0)
+        internal_error(exc)
 
     if not hit:
         sys.exit(0)
