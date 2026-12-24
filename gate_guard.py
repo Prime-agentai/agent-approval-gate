@@ -2093,6 +2093,29 @@ def log_block(rule_id, tool_name, text, tier, config, tier_state=TIER_OK):
         return REC_FAILED, f"{log_path}: {type(exc).__name__}: {exc}"
 
 
+def coerce_tool_input(tool_name, tool_input):
+    """Give a `tool_input` that is not an object the shape the rules read.
+
+    A harness that sends it as a string (`"tool_input": "git push ..."`, or
+    a JSON object encoded as a string) used to land under a made-up `value`
+    key, so for a shell tool the command was never parsed, only pattern
+    matched. A string that decodes to an object is that object; any other
+    string is the command of a shell tool.
+    """
+    if isinstance(tool_input, dict):
+        return tool_input
+    if isinstance(tool_input, str):
+        try:
+            decoded = json.loads(tool_input)
+        except ValueError:
+            decoded = None
+        if isinstance(decoded, dict):
+            return decoded
+        if tool_name in SHELL_TOOL_NAMES:
+            return {"command": tool_input}
+    return {"value": tool_input}
+
+
 def evaluate(payload, config):
     """Pure decision function: (payload, config) -> (rule_id, explanation) or
     None, plus context. Kept separate from main() so it's easy to unit test
@@ -2100,8 +2123,7 @@ def evaluate(payload, config):
     payload = normalize_payload(payload)
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input", {}) or {}
-    if not isinstance(tool_input, dict):
-        tool_input = {"value": tool_input}
+    tool_input = coerce_tool_input(tool_name, tool_input)
     text = flatten(tool_input)
     tier_state, tier, tier_path, tier_detail = read_trust_tier(config)
 
@@ -2189,6 +2211,31 @@ def internal_error(exc):
 BLANK_STDIN = object()
 
 
+def _reject_duplicate_keys(pairs):
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        # json.load keeps the last of two equal keys; another reader keeps
+        # the first. Which one the harness runs is unknowable from here.
+        raise ValueError("duplicate key in hook payload")
+    return dict(pairs)
+
+
+def _reject_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+
+def _strip_nul(value):
+    """Remove NUL from every string: bash drops a NUL from script text, so
+    `\\0git push ...` runs as `git push ...` but no rule pattern matches it."""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, dict):
+        return {_strip_nul(k): _strip_nul(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_strip_nul(v) for v in value]
+    return value
+
+
 def read_payload():
     """Read the hook envelope from stdin. Returns BLANK_STDIN for a blank stdin (a
     harness probing the hook, nothing to judge); raises on anything else that
@@ -2202,7 +2249,11 @@ def read_payload():
         raw = raw[1:]
     if not raw.strip():
         return BLANK_STDIN
-    return json.loads(raw)
+    data = json.loads(raw, object_pairs_hook=_reject_duplicate_keys,
+                      parse_constant=_reject_constant)
+    if not isinstance(data, dict):
+        raise ValueError("hook payload is not a JSON object")
+    return _strip_nul(data)
 
 
 def main():

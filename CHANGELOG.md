@@ -3,6 +3,32 @@
 Releases before 0.10.0 are described in the README ("New in 0.9.0") and in
 [docs/hardening-0.9.md](docs/hardening-0.9.md).
 
+## 0.11.2 (2026-12-24)
+
+Three envelope shapes that 0.11.1 still let through, found by running
+`gauntlet envelope` (hook-gauntlet 0.5.0) blind against this guard: 6 of 42 hostile
+envelopes ended in an allow on 0.11.1; on 0.11.2 it is 0 of 42 (the run covers the
+two seeds this guard blocks, each in 21 envelopes).
+
+* **NUL.** `\u0000git push ...` runs as the push (bash drops a NUL from script text
+  read from stdin or a file: `printf '\0echo hi\n' | bash` prints `hi`) but no
+  pattern matched it. NUL is now stripped from every string in the payload. Whether a
+  harness that runs `bash -c` truncates at the NUL instead is unverified; stripping is
+  correct for both readings, since the guard then judges the text bash would run.
+* **Duplicate keys.** `{"command": "git push ...", "command": "echo hi"}`: `json.load`
+  keeps the last, other readers keep the first, so the guard judged a decoy. Duplicate
+  keys (and `NaN`/`Infinity`) are now unparseable and take the 0.11.1 path: exit 2, or
+  0 when `fail_closed_on_internal_error` is `false`. A non-object top level is rejected
+  with a clear message instead of a crash further on.
+* **`tool_input` as a string.** It was filed under an invented `value` key, so a shell
+  command in it was pattern matched but never parsed (no `bash -c` unwrapping, no
+  variable resolution). A string that decodes to an object is now that object; any
+  other string is the command of a shell tool.
+* As with 0.11.1: Claude Code builds the payload with a JSON encoder, so none of these
+  is demonstrated as a way for a model to evade the guard; the NUL and string forms can
+  come from a harness encoder, duplicate keys cannot. This is consistency.
+* `tests/test_envelope_gaps.py`: 19 checks, 10 fail on 0.11.1 (source stashed).
+
 ## 0.11.1 (2026-12-23)
 
 An envelope the guard could not parse was allowed; the same guard blocked its own
