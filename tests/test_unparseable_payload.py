@@ -64,8 +64,12 @@ def main():
     deep = lambda n: "[" * n + "]" * n  # noqa: E731
     cases = {
         "200000-deep nesting": deep(200000),
+        # Carries a push, so every interpreter must refuse it: one with the
+        # int/str digit limit cannot parse it (fail closed, INTERNAL ERROR),
+        # one without parses it and the rules block the push.
         "6000-digit integer": '{"tool_name": "Bash", "tool_input": '
-                              '{"command": "x"}, "n": ' + "9" * 6000 + "}",
+                              '{"command": ' + json.dumps(PUSH) + '}, "n": '
+                              + "9" * 6000 + "}",
         "not JSON": "not json at all",
         "truncated JSON": good()[:-9],
         "trailing garbage": good() + " }}",
@@ -77,6 +81,11 @@ def main():
             r = run(data, tmp)
             check(f"{name}: exits 2 (fails closed) by default",
                   r.returncode == 2)
+            if name == "6000-digit integer":
+                check(f"{name}: refused as an internal error or by policy",
+                      b"INTERNAL ERROR" in r.stderr
+                      or b"BLOCKED BY APPROVAL GATE" in r.stderr)
+                continue
             check(f"{name}: says it was an internal error, not policy",
                   b"INTERNAL ERROR" in r.stderr)
 
